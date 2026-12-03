@@ -99,13 +99,13 @@ type PairKey<'a> = (&'a str, u32);
 /// divisor that brings the measure to the row's unit.
 type MeasureRow = (&'static str, fn(&Sample) -> f64, f64);
 
-/// The pairs of one model whose two samples were both measured.
+/// The pairs of one model for which both arms finished and passed the task.
 fn pairs<'a>(samples: &'a [Sample], model: &str) -> Vec<(&'a Sample, &'a Sample)> {
     let mut by_key: BTreeMap<PairKey<'a>, (Option<&'a Sample>, Option<&'a Sample>)> =
         BTreeMap::new();
     for sample in samples
         .iter()
-        .filter(|sample| sample.model == model && sample.measured)
+        .filter(|sample| sample.model == model && sample.measured && sample.passed)
     {
         let slot = by_key
             .entry((sample.task.as_str(), sample.trial))
@@ -193,18 +193,76 @@ fn passes(samples: &[Sample], model: &str, task: Option<&str>, arm: Arm) -> Stri
     )
 }
 
-fn mean_tokens(samples: &[Sample], model: &str, task: &str, arm: Arm) -> String {
-    let tokens: Vec<f64> = samples
-        .iter()
-        .filter(|sample| {
-            sample.model == model && sample.task == task && sample.arm == arm && sample.measured
-        })
-        .map(|sample| sample.total_tokens as f64)
-        .collect();
-    if tokens.is_empty() {
+fn mean_tokens(sum: u128, count: usize) -> String {
+    if count == 0 {
         "n/a".to_owned()
     } else {
-        grouped(tokens.iter().sum::<f64>() / tokens.len() as f64)
+        grouped(sum as f64 / count as f64)
+    }
+}
+
+/// For diagnostics include failing attempts, which can be the only runs to use recovery.
+fn intervention_report(out: &mut String, samples: &[Sample]) {
+    use crate::stream::Interventions;
+    type Counter = fn(&Interventions) -> u64;
+    let counters: [(&str, Counter); 8] = [
+        ("Schema rejections", |c| c.schema_rejections),
+        ("Unknown tools", |c| c.unknown_tools),
+        ("Foreground commands handed to jobs", |c| {
+            c.foreground_handoffs
+        }),
+        ("Provider retries scheduled", |c| c.provider_retries),
+        ("Summary retries started", |c| c.summary_retries),
+        ("Overflow compactions started", |c| c.overflow_compactions),
+        ("Repeated tool failure streaks", |c| {
+            c.repeated_tool_failure_streaks
+        }),
+        ("Streaks followed by a successful call", |c| {
+            c.recovered_tool_failure_streaks
+        }),
+    ];
+    if !samples.iter().any(|s| s.interventions.is_some()) {
+        return;
+    }
+    out.push_str("## Observed runtime behavior\n\nEach cell shows trials with at least one observed event / trials with recorded counters, followed by total events. Counts include failed runs. A partial stream can miss later events. Older records have no counters.\n\n");
+    for model in samples
+        .iter()
+        .map(|s| &s.model)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let _ = writeln!(
+            out,
+            "### {model}\n\n| Event | Base | Candidate |\n|---|---:|---:|"
+        );
+        for (name, counter) in counters {
+            let coverage = |arm| {
+                let mut observed = 0;
+                let mut exercised = 0;
+                let mut total = 0u128;
+                for counts in samples
+                    .iter()
+                    .filter(|s| s.arm == arm && &s.model == model)
+                    .filter_map(|s| s.interventions.as_ref())
+                {
+                    let n = counter(counts);
+                    observed += 1;
+                    exercised += usize::from(n > 0);
+                    total += u128::from(n);
+                }
+                if observed == 0 {
+                    "n/a".into()
+                } else {
+                    format!("{exercised}/{observed} ({total})")
+                }
+            };
+            let _ = writeln!(
+                out,
+                "| {name} | {} | {} |",
+                coverage(Arm::Base),
+                coverage(Arm::Candidate)
+            );
+        }
+        out.push('\n');
     }
 }
 
@@ -265,7 +323,7 @@ pub fn render(run: &RunRecord, samples: &[Sample]) -> String {
         out.push_str("**Both arms are the same executable.** This run measures no change: its intervals are the noise floor of this task set, these models, and this trial count. A later change inside them cannot be told from noise.\n\n");
     }
     out.push_str("## Method\n\n");
-    out.push_str("`bake-eval` ran every sample as `bake -p --output-format stream-json` in a copy of the task's workspace, with a home directory of its own that held only the provider account and the arm's settings named above, if any, so no user setting, skill, or context file was read. A sample passes when the run ends in `success` and the task's check script exits 0. A base and a candidate sample of the same task, model, and trial number are a pair; the pair's two samples started next to each other. A change is the ratio of the sums over the pairs in which both samples printed a result, and its 95% interval is a percentile bootstrap over those pairs (2,000 resamples, fixed seed). A measure that is 0 in most pairs has no interval. Because one large task can decide a ratio of sums, each model's requests and tokens are also given with every task weighing the same: the geometric mean over the tasks of each task's ratio of sums, resampled within each task. The sample records are in `samples.jsonl` and the run's parameters in `run.json`; `bake-eval report` writes this page from them.\n\n");
+    out.push_str("`bake-eval` ran every sample as `bake -p --output-format stream-json` in a copy of the task's workspace, with a home directory of its own that held only the provider account and the arm's settings named above, if any, so no user setting, skill, or context file was read. A new sample passes when Bake reports success, exits 0 within its deadline, and the task check passes. Historical records retain their original pass verdict. A base and a candidate sample of the same task, model, and trial number are a pair; the pair's two samples started next to each other. A change is the ratio of the sums over the pairs in which both samples passed and recorded usage, and its 95% interval is a percentile bootstrap over those pairs (2,000 resamples, fixed seed). A measure that is 0 in most pairs has no interval. Because one large task can decide a ratio of sums, each model's requests and tokens are also given with every task weighing the same: the geometric mean over the tasks of each task's ratio of sums, resampled within each task. The sample records are in `samples.jsonl` and the run's parameters in `run.json`; `bake-eval report` writes this page from them.\n\n");
     out.push_str("## Results\n\n");
     for model in &run.models {
         let pairs = pairs(samples, model);
@@ -273,11 +331,20 @@ pub fn render(run: &RunRecord, samples: &[Sample]) -> String {
         let _ = writeln!(out, "### {model}\n");
         let _ = writeln!(
             out,
-            "Passed: base {}, candidate {}. {} of {expected} pairs measured.\n",
+            "Passed: base {}, candidate {}. {} of {expected} pairs passed in both arms.\n",
             passes(samples, model, None, Arm::Base),
             passes(samples, model, None, Arm::Candidate),
             pairs.len(),
         );
+        if pairs.len() < expected {
+            out.push_str(
+                "Incomplete coverage. Efficiency figures describe only the passing pairs.\n\n",
+            );
+        }
+        if pairs.is_empty() {
+            out.push_str("No comparable pairs for this model.\n\n");
+            continue;
+        }
         out.push_str(
             "| Measure | Base | Candidate | Change | 95% interval |\n|---|---:|---:|---:|---|\n",
         );
@@ -305,17 +372,28 @@ pub fn render(run: &RunRecord, samples: &[Sample]) -> String {
         }
         out.push('\n');
     }
+    intervention_report(&mut out, samples);
     out.push_str("## Tasks\n\n");
-    out.push_str("| Task | Model | Passed, base | Passed, candidate | Mean tokens, base | Mean tokens, candidate |\n|---|---|---:|---:|---:|---:|\n");
+    out.push_str("| Task | Model | Passed, base | Passed, candidate | Passing pairs | Mean tokens, base | Mean tokens, candidate |\n|---|---|---:|---:|---:|---:|---:|\n");
     for (task, _) in &run.tasks {
         for model in &run.models {
+            let paired = pairs(samples, model);
+            let mut count = 0;
+            let mut base_tokens = 0u128;
+            let mut candidate_tokens = 0u128;
+            for (base, candidate) in paired.into_iter().filter(|(base, _)| base.task == *task) {
+                count += 1;
+                base_tokens += u128::from(base.total_tokens);
+                candidate_tokens += u128::from(candidate.total_tokens);
+            }
             let _ = writeln!(
                 out,
-                "| {task} | {model} | {} | {} | {} | {} |",
+                "| {task} | {model} | {} | {} | {count}/{} | {} | {} |",
                 passes(samples, model, Some(task), Arm::Base),
                 passes(samples, model, Some(task), Arm::Candidate),
-                mean_tokens(samples, model, task, Arm::Base),
-                mean_tokens(samples, model, task, Arm::Candidate),
+                run.trials,
+                mean_tokens(base_tokens, count),
+                mean_tokens(candidate_tokens, count),
             );
         }
     }
@@ -379,6 +457,8 @@ mod tests {
             outcome: if passed { "success" } else { "error" }.into(),
             error: (!passed).then(|| "the model\nfailed | badly".to_owned()),
             measured: true,
+            execution: None,
+            interventions: None,
             model_calls: tokens / 100,
             turns: 1,
             duration_ms: 2_000,
@@ -438,16 +518,26 @@ mod tests {
                 ));
             }
         }
-        // An unmeasured candidate leaves its pair out of the sums.
-        samples[7].measured = false;
+        // A provider refusal still printed usage. Its pair stays out of efficiency.
+        samples[7].total_tokens = 999_999;
+        samples[7].error = Some("provider API error (503)".into());
+        samples[7].interventions = Some(crate::stream::Interventions {
+            provider_retries: 2,
+            ..Default::default()
+        });
         let page = render(&record(), &samples);
+        assert!(
+            page.contains("| Provider retries scheduled | n/a | 1/1 (2) |"),
+            "{page}"
+        );
+        assert!(page.contains("Incomplete coverage"), "{page}");
         assert!(page.starts_with("# Evaluation: example\n\nRun on 2026-11-14 on linux/x86_64. Base: `bake 0.0.0` (`/base/bake`, 7 bytes)."), "{page}");
         assert!(
-            page.contains("8 samples, of which 7 printed a result."),
+            page.contains("8 samples, of which 8 printed a result."),
             "{page}"
         );
         assert!(
-            page.contains("Passed: base 4/4, candidate 3/4. 3 of 4 pairs measured."),
+            page.contains("Passed: base 4/4, candidate 3/4. 3 of 4 pairs passed in both arms."),
             "{page}"
         );
         assert!(
@@ -463,7 +553,7 @@ mod tests {
             "{page}"
         );
         assert!(
-            page.contains("| two | route/m:high | 2/2 | 1/2 | 1,000 | 800 |"),
+            page.contains("| two | route/m:high | 2/2 | 1/2 | 1/2 | 1,000 | 800 |"),
             "{page}"
         );
         assert!(
@@ -472,7 +562,7 @@ mod tests {
         );
         assert!(
             page.contains(
-                "- `two`, route/m:high, candidate, trial 2: `error`. the model failed \\| badly"
+                "- `two`, route/m:high, candidate, trial 2: `error`. provider API error (503)"
             ),
             "{page}"
         );

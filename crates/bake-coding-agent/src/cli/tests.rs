@@ -596,6 +596,42 @@ fn session_arguments_resolve_as_pi_resolves_them() {
     assert!(!is_session_path("0193abc"));
 }
 
+#[tokio::test]
+async fn invalid_settings_stop_startup_before_opening_a_session() {
+    let dir = setup_dirs("cli-invalid-settings");
+    let path = dir.join("home/settings.json");
+    let session = write_session(
+        &dir.join("saved"),
+        "0193cccc-0000-7000-8000-000000000000",
+        &dir.join("work").to_string_lossy(),
+    );
+    let original = std::fs::read(&session).expect("read session");
+    let args = parse_args(&strings(&[
+        "--session",
+        session.to_str().expect("session path"),
+        "--name",
+        "renamed",
+    ]));
+    for (kind, contents) in [
+        (StartKind::Interactive, b"{".as_slice()),
+        (StartKind::Rpc, b"[]"),
+        (StartKind::Print, b"{\"permission\xff\":{}}"),
+    ] {
+        std::fs::write(&path, contents).expect("write settings");
+        let (environment, stderr) = setup_environment(dir.path());
+        assert_eq!(
+            start_with(environment, args.clone(), kind).await.err(),
+            Some(1)
+        );
+        assert!(
+            text(&stderr).starts_with(&format!("Error: Invalid settings file {}:", path.display())),
+            "{kind:?}: {}",
+            text(&stderr)
+        );
+        assert_eq!(std::fs::read(&session).expect("read session"), original);
+    }
+}
+
 // Pi v1.5.2's `main`: print and RPC mode refuse a session whose stored
 // working directory is gone with Pi's bare message, before anything is
 // written to it, `--name` included. Interactive mode, whose continue,

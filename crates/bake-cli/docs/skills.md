@@ -49,4 +49,8 @@ bake -p "/skill:release-notes for v0.4.0"
 
 In an interactive session, the slash menu lists every loaded skill as `/skill:<name>` after the built-in commands, with its description. You can filter by `/skill:<name>` or fuzzy-match by the skill's bare name (for example `/rev`, `/rvw`, or `/review` finds `/skill:review`); choosing a skill with Enter or Tab fills `/skill:<name> ` in the draft ready for arguments. Submitting `/<name> [args]` directly also runs the skill as `/skill:<name> [args]` when `<name>` matches a loaded skill and is not a built-in command or prompt template.
 
+In the interactive composer, type `$` at the start of a word to list skills. Use the arrow keys to choose a skill and Tab to insert its name where you are typing. For example, typing `check $rvw` and pressing Tab can fill in `check $review `. Enter sends the draft. In ordinary prompts, each distinct `$name` separated by whitespace loads the matching skill once, in mention order. Unknown names stay in the text. Inside a quoted file mention such as `@"my $review notes.md"`, the dollar sign is part of the path.
+
+The transcript shows your request followed by a `✓ Loaded skill $name` action for each skill included in the turn. Press Ctrl+O to see its file path and the instructions sent with that request. Press Ctrl+O again to collapse the cards. Resumed sessions show the instructions saved with the turn.
+
 A name that matches no loaded skill sends the prompt as written.

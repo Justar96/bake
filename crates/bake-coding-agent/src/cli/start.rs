@@ -62,10 +62,10 @@ pub(super) async fn start_with(
         let cwd = cwd.clone();
         let args = args.clone();
         tokio::task::spawn_blocking(move || {
-            let settings = Settings::load(&home);
+            let settings = Settings::try_load_file(&crate::settings::settings_path(&home))
+                .map_err(SessionStartError::Error)?;
             let mut registry = ModelRegistry::load(&home);
             let mut warnings = startup_warnings;
-            warnings.extend(settings.warnings.iter().cloned());
             for (id, config, key) in extra_providers {
                 if let Err(message) = registry.add_provider_config(&id, config, key) {
                     warnings.push(message);
@@ -80,65 +80,66 @@ pub(super) async fn start_with(
                 .as_deref()
                 .map(normalize_path)
                 .or_else(|| settings.session_dir.clone());
-            let session =
-                create_session_manager(&args, &cwd, session_dir.as_deref(), &home, &mut warnings);
-            let session = session.and_then(|mut session| {
-                // Pi v1.5.2's `main`: outside interactive mode, a session
-                // whose stored working directory is gone is refused before
-                // anything is written to it. Interactive mode still opens it.
-                if kind != StartKind::Interactive
-                    && let Some(issue) = get_missing_session_cwd_issue(&session, &cwd)
-                {
-                    return Err(SessionStartError::Plain(format_missing_session_cwd_error(
-                        &issue,
-                    )));
-                }
-                if let Some(name) = args.name.as_deref().and_then(normalize_session_name) {
-                    session
-                        .append_session_info(&name)
-                        .map_err(|error| SessionStartError::Error(error.to_string()))?;
-                }
-                let resources = load_resources(
-                    &mut session,
-                    &settings,
-                    &args,
-                    &home,
-                    user_home,
-                    &plugins,
-                    true,
-                    &mut warnings,
+            let mut session =
+                create_session_manager(&args, &cwd, session_dir.as_deref(), &home, &mut warnings)?;
+            // Pi v1.5.2's `main`: outside interactive mode, a session
+            // whose stored working directory is gone is refused before
+            // anything is written to it. Interactive mode still opens it.
+            if kind != StartKind::Interactive
+                && let Some(issue) = get_missing_session_cwd_issue(&session, &cwd)
+            {
+                return Err(SessionStartError::Plain(format_missing_session_cwd_error(
+                    &issue,
+                )));
+            }
+            if let Some(name) = args.name.as_deref().and_then(normalize_session_name) {
+                session
+                    .append_session_info(&name)
+                    .map_err(|error| SessionStartError::Error(error.to_string()))?;
+            }
+            let resources = load_resources(
+                &mut session,
+                &settings,
+                &args,
+                &home,
+                user_home,
+                &plugins,
+                true,
+                &mut warnings,
+            )
+            .map_err(SessionStartError::Error)?;
+            let processed_files = if args.file_args.is_empty() {
+                Ok(file_processor::ProcessedFiles::default())
+            } else {
+                // AgentSession resizes prompt images against the selected model's limits.
+                process_file_arguments(
+                    &args.file_args,
+                    Path::new(&cwd),
+                    ProcessFileOptions {
+                        auto_resize_images: false,
+                    },
                 )
-                .map_err(SessionStartError::Error)?;
-                let processed_files = if args.file_args.is_empty() {
-                    Ok(file_processor::ProcessedFiles::default())
-                } else {
-                    // AgentSession resizes prompt images against the selected model's limits.
-                    process_file_arguments(
-                        &args.file_args,
-                        Path::new(&cwd),
-                        ProcessFileOptions {
-                            auto_resize_images: false,
-                        },
-                    )
-                    .map_err(SessionStartError::Error)
-                }?;
-                Ok((session, resources, processed_files))
-            });
-            (settings, registry, warnings, session)
+                .map_err(SessionStartError::Error)
+            }?;
+            Ok((
+                settings,
+                registry,
+                warnings,
+                session,
+                resources,
+                processed_files,
+            ))
         })
         .await
     };
-    let (settings, mut registry, warnings, session) = match loaded {
-        Ok(loaded) => loaded,
-        Err(join) => return Err(error(&stderr, &format!("Startup failed: {join}"))),
-    };
-    let (session, resources, processed_files) = match session {
-        Ok(session) => session,
-        Err(SessionStartError::Error(message)) => return Err(error(&stderr, &message)),
-        Err(SessionStartError::Plain(message)) => {
+    let (settings, mut registry, warnings, session, resources, processed_files) = match loaded {
+        Ok(Ok(loaded)) => loaded,
+        Ok(Err(SessionStartError::Error(message))) => return Err(error(&stderr, &message)),
+        Ok(Err(SessionStartError::Plain(message))) => {
             write_out(&stderr, &format!("{message}\n"));
             return Err(1);
         }
+        Err(join) => return Err(error(&stderr, &format!("Startup failed: {join}"))),
     };
     let has_existing_session = !session.build_session_context().messages.is_empty();
 

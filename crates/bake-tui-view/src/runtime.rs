@@ -149,7 +149,7 @@ pub enum ApprovalAnswer {
 /// What kind of session-defined command a [`DynamicCommand`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DynamicCommandKind {
-    /// A loaded skill, listed in the slash menu as `/skill:<name>`.
+    /// A loaded skill, listed as `/skill:<name>` or as an inline `$name` mention.
     Skill,
     /// A loaded prompt template, listed in the slash menu as `/<name>`.
     Template,
@@ -160,7 +160,7 @@ pub enum DynamicCommandKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicCommand {
     /// The skill or template name without the leading `/` (for a skill, just
-    /// `<name>`; the view prefixes `skill:`).
+    /// `<name>`; the slash menu prefixes `skill:`).
     pub name: String,
     /// Optional argument placeholder, such as a template's `argument-hint`.
     pub hint: Option<String>,

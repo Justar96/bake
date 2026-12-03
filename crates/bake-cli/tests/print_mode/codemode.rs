@@ -40,6 +40,34 @@ fn workspace(name: &str, port: u16) -> Workspace {
 }
 
 #[test]
+fn docs_command_guidance_matches_the_callable_shell() {
+    let server = Server::start(Reply::sse());
+    let workspace = workspace("docs-capability", server.port);
+    std::fs::write(
+        workspace.home().join("settings.json"),
+        r#"{"codemode":{"mode":"only"}}"#,
+    )
+    .expect("settings");
+    for (tools, declarations, shell) in [
+        ("read,bash", vec!["read", "bash"], true),
+        ("read", vec!["read"], false),
+        ("read,bash,codemode", vec!["codemode"], true),
+        ("read,codemode", vec!["codemode"], false),
+    ] {
+        let out = workspace.run(&["-p", "--no-session", "--tools", tools, "Hello"], None);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let requests = server.requests();
+        let request = requests.last().expect("provider request");
+        assert_eq!(declared(request), declarations);
+        assert_eq!(
+            request.body.to_string().contains("to list the topics"),
+            shell,
+            "{tools}"
+        );
+    }
+}
+
+#[test]
 fn print_mode_runs_a_codemode_script_over_read_and_bash() {
     let server = Server::start_sequence(vec![
         Reply::tool_call("codemode", &json!({ "code": SCRIPT })),

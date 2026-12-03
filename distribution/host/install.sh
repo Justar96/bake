@@ -59,8 +59,28 @@ fail() {
   exit 1
 }
 
+# On a terminal, each step leads with Bake's burnt orange mark and the last
+# line is bold; elsewhere, or with NO_COLOR set, the lines are plain text.
+mark=
+strong=
+plain=
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8* | *utf-8* | *UTF8* | *utf8*) dot='●' ;;
+    *) dot='*' ;;
+  esac
+  mark=$(printf '\033[38;5;166m%s\033[0m ' "$dot")
+  strong=$(printf '\033[1m')
+  plain=$(printf '\033[0m')
+fi
+
 step() {
-  printf '%s\n' "$*"
+  printf '%s%s\n' "$mark" "$*"
+}
+
+# The closing line: what to run next.
+finish() {
+  printf '%s%s%s%s\n' "$mark" "$strong" "$*" "$plain"
 }
 
 need() {
@@ -137,6 +157,16 @@ fetch_to() {
     curl -fsSL --connect-timeout 20 --max-time "$3" "$1" -o "$2" || fail "could not download $1"
   else
     wget -q --timeout=20 --tries=2 -O "$2" "$1" || fail "could not download $1"
+  fi
+}
+
+# The archive is the one long transfer: on a terminal, curl draws its
+# progress bar on standard error.
+fetch_archive() {
+  if [ -t 2 ] && need curl; then
+    curl -fL --progress-bar --connect-timeout 20 --max-time "$3" "$1" -o "$2" || fail "could not download $1"
+  else
+    fetch_to "$1" "$2" "$3"
   fi
 }
 
@@ -776,7 +806,7 @@ install_release() {
   step "Found Bake $version for $target"
 
   step "Downloading $file"
-  fetch_to "$download_url/native/releases/$version/$file" "$temporary/$file" 1800
+  fetch_archive "$download_url/native/releases/$version/$file" "$temporary/$file" 1800
   actual_size=$(wc -c < "$temporary/$file" | tr -d ' ')
   [ "$actual_size" = "$size" ] || fail "$file is $actual_size bytes, not the $size the manifest states"
   actual=$(sha256_of "$temporary/$file")
@@ -911,6 +941,6 @@ fi
 
 install_release
 case ":$PATH:" in
-  *":$bin_dir:"*) step 'Run: bake' ;;
-  *) step "Add $bin_dir to PATH, then run: bake" ;;
+  *":$bin_dir:"*) finish 'Run: bake' ;;
+  *) finish "Add $bin_dir to PATH, then run: bake" ;;
 esac

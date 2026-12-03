@@ -75,7 +75,7 @@ pub fn verify_live(root: &Path, base: &str, version: &str, complete: bool) -> Re
         for (target, artifact) in &manifest.artifacts {
             let path = scratch.path().join(&artifact.file);
             source
-                .download(&manifest.version, artifact, &path, &HostEffects)
+                .download(&manifest.version, artifact, &path, &HostEffects, &|_| {})
                 .await
                 .map_err(|error| format!("{target}: {error}"))?;
         }

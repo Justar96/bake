@@ -1,0 +1,31 @@
+{
+  "name": "Composer skill mentions and compact action cards",
+  "date": "2026-12-03",
+  "base": {
+    "path": "/home/jtar-wsl/bake-skill-eval-SCOhFN/base-bake",
+    "version": "bake 0.4.11",
+    "bytes": 73692168
+  },
+  "candidate": {
+    "path": "/home/jtar-wsl/bake-skill-eval-SCOhFN/candidate-target/release/bake",
+    "version": "bake 0.4.11",
+    "bytes": 73723704
+  },
+  "same_executable": false,
+  "base_settings": {},
+  "candidate_settings": {},
+  "models": [
+    "cliproxyapi/gemini-4-hydrogen-xhigh:high"
+  ],
+  "tasks": [
+    [
+      "skill-crowd",
+      "Product wants to show when each user last signed in, so we need a nullable `last_login_at` timestamp column on the `users` table. Can you write the migration for it?"
+    ]
+  ],
+  "trials": 5,
+  "jobs": 2,
+  "max_model_calls": 60,
+  "run_timeout_ms": 900000,
+  "host": "linux/x86_64"
+}

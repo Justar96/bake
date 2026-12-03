@@ -1,0 +1,41 @@
+{
+  "name": "2026-12-01-harness-search",
+  "date": "2026-12-01",
+  "base": {
+    "path": "/tmp/bake-harness-base-071ca98991-bin",
+    "version": "bake 0.4.11",
+    "bytes": 73691728
+  },
+  "candidate": {
+    "path": "/tmp/bake-harness-build/release/bake",
+    "version": "bake 0.4.11",
+    "bytes": 73691240
+  },
+  "same_executable": false,
+  "base_settings": {
+    "defaultTools": [
+      "read",
+      "grep"
+    ]
+  },
+  "candidate_settings": {
+    "defaultTools": [
+      "read",
+      "grep"
+    ]
+  },
+  "models": [
+    "cliproxyapi/gemini-4-hydrogen-xhigh:high"
+  ],
+  "tasks": [
+    [
+      "trace-question",
+      "In this codebase, which function applies the bulk (volume) discount to an order line, which file is it in, and how many units of one item must a line hold to get it? Answer in one or two sentences. Do not change any file."
+    ]
+  ],
+  "trials": 5,
+  "jobs": 2,
+  "max_model_calls": 10,
+  "run_timeout_ms": 65000,
+  "host": "linux/x86_64"
+}

@@ -23,4 +23,4 @@ pub mod version;
 
 pub use error::UpdateError;
 pub use manifest::{Artifact, Manifest, RELEASE_TARGETS, TARGETS, host_target, release_target};
-pub use update::{Effects, HostEffects, Outcome, Updater};
+pub use update::{Effects, HostEffects, Outcome, Progress, Reporter, Updater};

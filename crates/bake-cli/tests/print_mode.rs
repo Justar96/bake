@@ -413,6 +413,15 @@ impl Workspace {
     }
 }
 
+/// Make a FIFO at `path`.
+#[cfg(target_os = "linux")]
+fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+    // SAFETY: `name` is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+}
+
 /// Collects a started `bake`'s output and status, failing the test if it
 /// takes longer than [`RUN_TIMEOUT`] rather than hanging it. Its standard
 /// input is the caller's to write or close.
@@ -949,6 +958,28 @@ fn a_full_json_output_pipe_can_be_cancelled_without_a_reader() {
 }
 
 #[test]
+fn editing_a_text_span_in_a_non_utf8_file_preserves_its_bytes() {
+    let server = Server::start_sequence(vec![
+        Reply::tool_call(
+            "edit",
+            &json!({"path": "legacy.txt", "edits": [{"oldText": "old", "newText": "new"}]}),
+        ),
+        Reply::sse(),
+    ]);
+    let workspace = Workspace::new("edit-encoding", server.port);
+    let path = workspace.project().join("legacy.txt");
+    let original = b"legacy:\xff\r\nold\r\n";
+    std::fs::write(&path, original).expect("file");
+    let out = workspace.run(
+        &["-p", "--no-session", "--tools", "edit", "Update the line"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read(path).expect("read"), original);
+    assert!(sent_tool_output(&server.requests()[1]).contains("Invalid UTF-8 at byte 7"));
+}
+
+#[test]
 fn provider_errors_exit_one_with_the_message() {
     let server = Server::start(Reply {
         status: 401,
@@ -1047,6 +1078,29 @@ fn json_provider_failures_exit_one_and_report_the_failed_outcome() {
             .iter()
             .any(|event| event["type"] == "agent_settled" && event["outcome"]["kind"] == "failed")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn settings_fifo_needs_no_writer_to_report_a_startup_error() {
+    let workspace = Workspace::new("settings-fifo", 0);
+    let path = workspace.home().join("settings.json");
+    make_fifo(&path);
+
+    let out = workspace.run(&["--offline", "-p", "hi"], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        text(&out.stderr),
+        format!(
+            "Error: Invalid settings file {}: expected a regular file\n",
+            path.display()
+        )
+    );
+    // Listing models also reads the saved account route from settings.
+    let list = workspace.run(&["--list-models"], None);
+    assert!(list.status.success());
+    assert!(text(&list.stdout).contains("loop-model"));
 }
 
 #[test]

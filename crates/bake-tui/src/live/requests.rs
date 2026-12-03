@@ -93,22 +93,26 @@ impl Driver {
                     return self.refuse(id, text, reason);
                 }
                 let images: Vec<ImageContent> = prompt.images.iter().map(image_content).collect();
+                let input = UserPrompt::composer(text);
                 match running {
                     // Pi's `onSubmit` while streaming: a steer. One with
                     // images waits for the next turn instead, so they stay
                     // with their prompt, and so does one sent after a
                     // cancel, which must not join the run it stops.
                     Some(run) if images.is_empty() && !run.cancelled => {
-                        match self.session.steer(&text, Vec::new()).await {
+                        match self.session.steer_input(input, Vec::new()).await {
                             Ok(()) => self.send(RuntimeUpdate::Admitted(prompt.id)),
-                            Err(reason) => self.refuse(id, text, reason),
+                            Err(reason) => self.send(RuntimeUpdate::Refused {
+                                id: prompt.id,
+                                reason,
+                            }),
                         }
                     }
                     Some(_) => {
-                        self.waiting.push_back(Queued { id, text, images });
+                        self.waiting.push_back(Queued { id, input, images });
                         self.publish_pending();
                     }
-                    None => *running = Some(self.begin(Queued { id, text, images })),
+                    None => *running = Some(self.begin(Queued { id, input, images })),
                 }
             }
             // Pi's `onEscape` while streaming.
@@ -139,6 +143,7 @@ impl Driver {
                     return;
                 };
                 run.cancelled = true;
+                run.control.cancel();
                 let queued = self.session.clear_queue();
                 let returned: Vec<String> = queued
                     .steering
@@ -149,7 +154,11 @@ impl Driver {
                     self.send(RuntimeUpdate::Returned(returned));
                 }
                 for waiting in std::mem::take(&mut self.waiting) {
-                    self.refuse(waiting.id, waiting.text, INTERRUPTED_PROMPT.into());
+                    self.refuse(
+                        waiting.id,
+                        waiting.input.into_draft(),
+                        INTERRUPTED_PROMPT.into(),
+                    );
                 }
                 self.publish_pending();
                 let session = Arc::clone(&self.session);
@@ -200,13 +209,14 @@ impl Driver {
                         kept.push_back(queued);
                         continue;
                     }
-                    match self.session.steer(&queued.text, Vec::new()).await {
+                    let draft = queued.input.draft().to_owned();
+                    match self.session.steer_input(queued.input, Vec::new()).await {
                         Ok(()) => {
                             if let Some(id) = queued.id {
                                 self.send(RuntimeUpdate::Admitted(id));
                             }
                         }
-                        Err(reason) => self.refuse(queued.id, queued.text, reason),
+                        Err(reason) => self.refuse(queued.id, draft, reason),
                     }
                 }
                 self.waiting = kept;

@@ -258,13 +258,15 @@ impl Driver {
         let mut declined = Vec::new();
         let mut reason = None;
         for mut prompt in std::mem::take(&mut self.held) {
-            if let Some(rewritten) = rewrite_skill_shorthand(&prompt.text, &templates, &skills) {
-                prompt.text = rewritten;
+            if let Some(rewritten) =
+                rewrite_skill_shorthand(prompt.input.draft(), &templates, &skills)
+            {
+                prompt.input = UserPrompt::new(rewritten);
             }
-            match command_line_refusal(&prompt.text, &templates) {
+            match command_line_refusal(prompt.input.draft(), &templates) {
                 Some(why) => {
                     reason.get_or_insert(why);
-                    declined.push(prompt.text);
+                    declined.push(prompt.input.into_draft());
                 }
                 None => self.waiting.push_back(prompt),
             }
@@ -287,15 +289,20 @@ impl Driver {
             seed: format!("{}-{}", self.session.session_id(), self.turns),
         });
         let session = Arc::clone(&self.session);
-        let Queued { id, text, images } = prompt;
-        let sent = text.clone();
-        let task = tokio::spawn(async move {
-            session
-                .prompt_with_control(&sent, images, RunControl::default())
-                .await
+        let Queued { id, input, images } = prompt;
+        let text = input.draft().to_owned();
+        let control = RunControl::default();
+        let task = tokio::spawn({
+            let control = control.clone();
+            async move {
+                session
+                    .prompt_input_with_control(input, images, control)
+                    .await
+            }
         });
         Running {
             task,
+            control,
             id,
             text,
             cancelled: false,
@@ -331,13 +338,14 @@ impl Driver {
             seed: format!("{}-{}", self.session.session_id(), self.turns),
         });
         let session = Arc::clone(&self.session);
-        let task = tokio::spawn(async move {
-            session
-                .deliver_job_notices_with_control(RunControl::default())
-                .await
+        let control = RunControl::default();
+        let task = tokio::spawn({
+            let control = control.clone();
+            async move { session.deliver_job_notices_with_control(control).await }
         });
         Some(Running {
             task,
+            control,
             id: None,
             text: String::new(),
             cancelled: false,
@@ -407,11 +415,10 @@ impl Driver {
         // A steer that arrived as the run was ending stays queued with no
         // run to take it; it runs next, ahead of the other waiting prompts.
         if !self.session.queued_messages().is_empty() {
-            let queued = self.session.clear_queue();
-            for text in queued.steering.into_iter().chain(queued.follow_up).rev() {
+            for input in self.session.clear_queued_inputs().into_iter().rev() {
                 self.waiting.push_front(Queued {
                     id: None,
-                    text,
+                    input,
                     images: Vec::new(),
                 });
             }

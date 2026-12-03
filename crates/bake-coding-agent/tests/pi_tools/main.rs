@@ -576,13 +576,19 @@ async fn run_case(case: &Value) -> Result<(), String> {
     if let Some(revised) = revised_in_v1_5_2(tool_name, name) {
         expected = json!({ "result": revised });
     }
+    let mut expected_after = &case["after"];
+    if (tool_name, name) == ("edit", "invalid-utf8") {
+        // Bake refuses the lossy rewrite recorded in this upstream fixture.
+        expected = json!({"error": "Could not edit file: f.txt. Invalid UTF-8 at byte 1. The file was left unchanged."});
+        expected_after = &case["files"][0]["base64"];
+    }
     if case.get("imageDataExact") == Some(&json!(false)) {
         mask_image_data(&mut mine);
         mask_image_data(&mut expected);
     }
     if mine != expected {
         return Err(format!(
-            "{tool_name}/{name}:\n  bake: {}\n  pi:   {}",
+            "{tool_name}/{name}:\n  actual: {}\n  expected: {}",
             serde_json::to_string(&mine).unwrap_or_default(),
             serde_json::to_string(&expected).unwrap_or_default()
         ));
@@ -605,10 +611,9 @@ async fn run_case(case: &Value) -> Result<(), String> {
                 ))
             })
             .unwrap_or(Value::Null);
-        if after != case["after"] {
+        if &after != expected_after {
             return Err(format!(
-                "{tool_name}/{name}: file after is {after}, Pi left {}",
-                case["after"]
+                "{tool_name}/{name}: file after is {after}, expected {expected_after}"
             ));
         }
     }

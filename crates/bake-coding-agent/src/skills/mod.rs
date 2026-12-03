@@ -99,7 +99,8 @@ pub struct Skill {
     /// Where it was found: `project`, `user`, `path`, or a caller's label.
     pub source: String,
     /// `disable-model-invocation: true`: left out of the system prompt and
-    /// reachable only through `/skill:name`.
+    /// reachable through an explicit invocation such as `/skill:name` or
+    /// an interactive `$name` mention.
     pub disable_model_invocation: bool,
 }
 
@@ -902,21 +903,53 @@ pub fn expand_skill_command(text: &str, skills: &[Skill]) -> String {
     let Some(skill) = skills.iter().find(|skill| skill.name == name) else {
         return text.to_owned();
     };
-    let Ok(Some(content)) = read_text_file(Path::new(&skill.file_path), MAX_SKILL_FILE_BYTES)
-    else {
+    let Some(block) = skill_block(skill) else {
         return text.to_owned();
     };
-    let body = strip_frontmatter(&content);
-    let block = format!(
-        "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
-        skill.name,
-        skill.file_path,
-        skill.base_dir,
-        trim(&body)
-    );
     if args.is_empty() {
         block
     } else {
         format!("{block}\n\n{args}")
     }
+}
+
+pub(crate) fn expand_skill_mentions(text: &str, skills: &[Skill]) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut expanded = String::new();
+    let mut quoted_file = false;
+    for word in text.split_whitespace() {
+        if quoted_file {
+            quoted_file = !word.contains('"');
+            continue;
+        }
+        if let Some(path) = word.strip_prefix("@\"") {
+            quoted_file = !path.contains('"');
+            continue;
+        }
+        if let Some(name) = word.strip_prefix('$')
+            && let Some(skill) = skills.iter().find(|skill| skill.name == name)
+            && seen.insert(name)
+            && let Some(block) = skill_block(skill)
+        {
+            expanded.push_str(&block);
+            expanded.push_str("\n\n");
+        }
+    }
+    if expanded.is_empty() {
+        return None;
+    }
+    expanded.push_str(text);
+    Some(expanded)
+}
+
+fn skill_block(skill: &Skill) -> Option<String> {
+    let content = read_text_file(Path::new(&skill.file_path), MAX_SKILL_FILE_BYTES).ok()??;
+    let body = strip_frontmatter(&content);
+    Some(format!(
+        "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
+        skill.name,
+        skill.file_path,
+        skill.base_dir,
+        trim(&body)
+    ))
 }

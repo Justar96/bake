@@ -1,8 +1,9 @@
 //! The terminal's own status indicators for a live session: the window title,
-//! a progress indicator while a turn runs, and a desktop notification when
-//! a turn ends or asks for approval while the terminal is out of focus.
-//! Ghostty shows all three; the terminal loop writes them between frames,
-//! and the terminal owner records what restoration must undo.
+//! a progress indicator while a turn runs, a desktop notification when a
+//! turn ends or asks for approval while the terminal is out of focus, and
+//! program status where the terminal tracks it. Ghostty shows the first
+//! three and Rex the last; the terminal loop writes them between frames, and
+//! the terminal owner records what restoration must undo.
 //!
 //! The title is Pi v1.4.0's (`4a080252f06caf63a525d7873c5d94d3c23887e0`,
 //! `coding-agent/src/modes/interactive/interactive-mode.ts`
@@ -30,6 +31,19 @@
 //! unset, only Ghostty shows them. Inside Herdr, which notifies about its
 //! panes itself, the terminal names itself `herdr`, so they stay off.
 //!
+//! Program status is the Program Status Protocol, revision 0.4 (OSC 7501,
+//! <https://www.superlogical.com/rex/docs/build/program-status>), sent only
+//! to a terminal that answered its query at startup ([`crate::probe`]), as
+//! Rex does. Bake reports one root record, `app=bake`: `working` while a
+//! turn runs, `blocked` with `kind=permission` while an approval waits,
+//! `done` or `error` once a turn completes or fails, and `idle` otherwise,
+//! including after Esc stops a turn, as the protocol asks. Its `msg` is
+//! [`Lifecycle::detail`] or the outcome, its `title` the session's name,
+//! both base64. The protocol keeps no heartbeat, so a report is sent only
+//! when it changes; restoration clears the record. Such a terminal shows
+//! the session's state itself, so progress and notifications default to off
+//! there.
+//!
 //! Every text an indicator carries is one line without control characters
 //! ([`one_line`]), so a session name read from a file cannot end a sequence
 //! early or start one of its own.
@@ -40,8 +54,10 @@ use std::time::Duration;
 use bake_coding_agent::settings::Settings;
 use bake_tui_view::runtime::RuntimeUpdate;
 use bake_tui_view::state::Outcome;
+use base64::Engine as _;
 
 use crate::lifecycle::{Activity, Lifecycle, one_line};
+use crate::probe::Answers;
 
 /// How often progress is sent again while it shows, Pi's keep-alive.
 const KEEPALIVE: Duration = Duration::from_secs(1);
@@ -51,6 +67,13 @@ const ERROR_HOLD: Duration = Duration::from_secs(10);
 const TITLE: usize = 120;
 /// The most characters a notification's title or body keeps.
 const NOTE: usize = 120;
+/// The most characters a program status title keeps, within the
+/// protocol's 192 bytes.
+const STATUS_TITLE: usize = 48;
+/// What a completed turn says.
+const READY: &str = "Ready for your next prompt";
+/// What a failed turn says.
+const FAILED: &str = "The turn ended with an error";
 
 /// Saves the terminal's window and icon titles on its title stack.
 pub(crate) const PUSH_TITLE: &str = "\x1b[22;0t";
@@ -58,33 +81,46 @@ pub(crate) const PUSH_TITLE: &str = "\x1b[22;0t";
 pub(crate) const POP_TITLE: &str = "\x1b[23;0t";
 /// Removes the progress indicator.
 pub(crate) const CLEAR_PROGRESS: &str = "\x1b]9;4;0\x07";
+/// Removes the program status records Bake reported.
+pub(crate) const CLEAR_STATUS: &str = "\x1b]7501;state=clear\x1b\\";
 
 /// Which optional indicators the terminal gets. The title is always set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Capabilities {
     pub(crate) progress: bool,
     pub(crate) notifications: bool,
+    /// The terminal answered the Program Status Protocol's query.
+    pub(crate) program_status: bool,
 }
 
 impl Capabilities {
-    /// The settings' choices, or where unset, whether the terminal is
-    /// Ghostty.
-    pub(crate) fn resolve(env: impl Fn(&str) -> Option<String>, settings: &Settings) -> Self {
-        let ghostty = ghostty(&env);
+    /// What the terminal `answered`, and for progress and notifications
+    /// the settings' choices, or where unset, whether the terminal is
+    /// Ghostty and does not track program status itself.
+    pub(crate) fn resolve(
+        env: impl Fn(&str) -> Option<String>,
+        answered: &Answers,
+        settings: &Settings,
+    ) -> Self {
+        let program_status = answered.program_status;
+        let ghostty = ghostty(&env, answered) && !program_status;
         Self {
             progress: settings.show_terminal_progress.unwrap_or(ghostty),
             notifications: settings.terminal_notifications.unwrap_or(ghostty),
+            program_status,
         }
     }
 }
 
 /// Whether the terminal is Ghostty: it names itself in `TERM_PROGRAM`, or,
-/// where that is not passed on, as over SSH, its `TERM` is Ghostty's own.
-/// A multiplexer such as tmux or Herdr names itself instead.
-fn ghostty(env: &impl Fn(&str) -> Option<String>) -> bool {
+/// where that is not passed on, as over SSH, its `TERM` is Ghostty's own
+/// or its XTVERSION answer names it, as it does when `TERM` fell back to
+/// `xterm-256color`. A multiplexer such as tmux or Herdr names itself
+/// instead.
+fn ghostty(env: &impl Fn(&str) -> Option<String>, answered: &Answers) -> bool {
     match env("TERM_PROGRAM").filter(|program| !program.is_empty()) {
         Some(program) => program == "ghostty",
-        None => env("TERM").as_deref() == Some("xterm-ghostty"),
+        None => env("TERM").as_deref() == Some("xterm-ghostty") || answered.ghostty(),
     }
 }
 
@@ -123,6 +159,13 @@ impl Progress {
     }
 }
 
+/// How the last turn ended, as program status reports it until the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Done,
+    Error,
+}
+
 /// What one flush writes, and what restoration must then undo.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Output {
@@ -131,6 +174,8 @@ pub(crate) struct Output {
     pub(crate) pushed_title: bool,
     /// Whether a progress indicator shows, when this flush changed that.
     pub(crate) progress: Option<bool>,
+    /// A program status record was reported.
+    pub(crate) status: bool,
 }
 
 /// The indicators' state: what the runtime's updates say, and what the
@@ -152,6 +197,10 @@ pub(crate) struct Indicators {
     failed_until: Option<Duration>,
     /// Notification bodies waiting for the next flush.
     notes: Vec<String>,
+    /// How the last turn ended, until the next starts.
+    ended: Option<Ended>,
+    /// The program status report sent last.
+    status: Option<String>,
     title: Option<String>,
     pushed: bool,
     progress: Progress,
@@ -169,6 +218,8 @@ impl Indicators {
             announced: None,
             failed_until: None,
             notes: Vec::new(),
+            ended: None,
+            status: None,
             title: None,
             pushed: false,
             progress: Progress::Clear,
@@ -193,15 +244,20 @@ impl Indicators {
             RuntimeUpdate::Status(status) => self.name.clone_from(&status.name),
             RuntimeUpdate::TurnStarted { .. } | RuntimeUpdate::Replaced(_) => {
                 self.failed_until = None;
+                self.ended = None;
             }
             RuntimeUpdate::TurnEnded(outcome) => match outcome {
-                Outcome::Completed => self.notify("Ready for your next prompt"),
+                Outcome::Completed => {
+                    self.ended = Some(Ended::Done);
+                    self.notify(READY);
+                }
                 Outcome::Failed => {
                     self.failed_until = Some(now + ERROR_HOLD);
-                    self.notify("The turn ended with an error");
+                    self.ended = Some(Ended::Error);
+                    self.notify(FAILED);
                 }
                 // Esc stopped it, so someone is there.
-                Outcome::Interrupted => {}
+                Outcome::Interrupted => self.ended = None,
             },
             RuntimeUpdate::Approvals(queue) => {
                 if let Some(front) = queue.first()
@@ -239,6 +295,40 @@ impl Indicators {
     fn note_title(&self) -> String {
         let title = format!("bake - {}", self.name.as_deref().unwrap_or(&self.dir));
         one_line(&title, NOTE).replace(';', ",")
+    }
+
+    /// The program status report for the session as it is now.
+    fn status_report(&self) -> String {
+        let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let (state, kind) = match (self.lifecycle.activity(), self.ended) {
+            (Activity::Blocked, _) => ("blocked", Some("permission")),
+            (Activity::Working, _) => ("working", None),
+            (Activity::Idle, Some(Ended::Done)) => ("done", None),
+            (Activity::Idle, Some(Ended::Error)) => ("error", None),
+            (Activity::Idle, None) => ("idle", None),
+        };
+        let mut report = format!("\x1b]7501;state={state}");
+        if let Some(kind) = kind {
+            report.push_str(&format!(":kind={kind}"));
+        }
+        report.push_str(":app=bake");
+        if let Some(name) = &self.name {
+            let title = one_line(name, STATUS_TITLE);
+            if !title.is_empty() {
+                report.push_str(&format!(":title={}", encode(&title)));
+            }
+        }
+        let outcome = match state {
+            "done" => Some(READY),
+            "error" => Some(FAILED),
+            _ => None,
+        };
+        let message = self.lifecycle.detail().or(outcome.map(str::to_owned));
+        if let Some(message) = message {
+            report.push_str(&format!(":msg={}", encode(&message)));
+        }
+        report.push_str("\x1b\\");
+        report
     }
 
     fn wanted_progress(&self, now: Duration) -> Progress {
@@ -282,6 +372,15 @@ impl Indicators {
                 self.progress_at = now;
             }
         }
+        let mut status = false;
+        if self.capabilities.program_status {
+            let report = self.status_report();
+            if self.status.as_ref() != Some(&report) {
+                sequence.push_str(&report);
+                self.status = Some(report);
+                status = true;
+            }
+        }
         if !self.notes.is_empty() {
             let title = self.note_title();
             for body in self.notes.drain(..) {
@@ -292,6 +391,7 @@ impl Indicators {
             sequence,
             pushed_title,
             progress,
+            status,
         })
     }
 
@@ -324,6 +424,7 @@ mod tests {
             Capabilities {
                 progress,
                 notifications,
+                program_status: false,
             },
             "bake".into(),
         )
@@ -381,9 +482,11 @@ mod tests {
             }
         };
         let defaults = Settings::default();
+        let silent = Answers::default();
         let on = Capabilities {
             progress: true,
             notifications: true,
+            program_status: false,
         };
         for ghostty in [
             &[("TERM_PROGRAM", "ghostty"), ("TERM", "xterm-ghostty")][..],
@@ -392,7 +495,7 @@ mod tests {
             &[("TERM_PROGRAM", ""), ("TERM", "xterm-ghostty")],
             &[("TERM", "xterm-ghostty")],
         ] {
-            assert_eq!(Capabilities::resolve(env(ghostty), &defaults), on);
+            assert_eq!(Capabilities::resolve(env(ghostty), &silent, &defaults), on);
         }
         for other in [
             &[("TERM_PROGRAM", "herdr"), ("TERM", "xterm-256color")][..],
@@ -402,7 +505,7 @@ mod tests {
             &[],
         ] {
             assert_eq!(
-                Capabilities::resolve(env(other), &defaults),
+                Capabilities::resolve(env(other), &silent, &defaults),
                 Capabilities::default()
             );
         }
@@ -412,10 +515,11 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(
-            Capabilities::resolve(env(&[("TERM_PROGRAM", "WezTerm")]), &chosen),
+            Capabilities::resolve(env(&[("TERM_PROGRAM", "WezTerm")]), &silent, &chosen),
             Capabilities {
                 progress: true,
-                notifications: false
+                notifications: false,
+                program_status: false,
             }
         );
         let off = Settings {
@@ -424,9 +528,165 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(
-            Capabilities::resolve(env(&[("TERM_PROGRAM", "ghostty")]), &off),
+            Capabilities::resolve(env(&[("TERM_PROGRAM", "ghostty")]), &silent, &off),
             Capabilities::default()
         );
+        // Over SSH with a fallback TERM, Ghostty names itself when asked;
+        // a multiplexer that names itself still wins.
+        let named = Answers {
+            version: Some("ghostty 1.3.1".into()),
+            ..Answers::default()
+        };
+        assert_eq!(
+            Capabilities::resolve(env(&[("TERM", "xterm-256color")]), &named, &defaults),
+            on
+        );
+        assert_eq!(
+            Capabilities::resolve(env(&[("TERM_PROGRAM", "tmux")]), &named, &defaults),
+            Capabilities::default()
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_tracks_program_status_gets_it_instead_of_progress() {
+        let env = |name: &str| (name == "TERM_PROGRAM").then(|| "ghostty".to_owned());
+        let rex = Answers {
+            program_status: true,
+            version: Some("ghostty 1.3.1".into()),
+            ..Answers::default()
+        };
+        assert_eq!(
+            Capabilities::resolve(env, &rex, &Settings::default()),
+            Capabilities {
+                progress: false,
+                notifications: false,
+                program_status: true,
+            }
+        );
+        // The settings still choose.
+        let chosen = Settings {
+            terminal_notifications: Some(true),
+            ..Settings::default()
+        };
+        assert!(Capabilities::resolve(env, &rex, &chosen).notifications);
+    }
+
+    fn reported(sequence: &str) -> Vec<String> {
+        sequence
+            .split("\x1b]7501;")
+            .skip(1)
+            .map(|report| report.split('\x1b').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn b64(text: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    #[test]
+    fn program_status_follows_the_turn_and_is_sent_only_when_it_changes() {
+        let mut s = Indicators::new(
+            Capabilities {
+                program_status: true,
+                ..Capabilities::default()
+            },
+            "bake".into(),
+        );
+        let first = s.flush(at(0)).unwrap();
+        assert!(first.status);
+        assert!(
+            first
+                .sequence
+                .ends_with("\x1b]7501;state=idle:app=bake\x1b\\")
+        );
+        // No heartbeat: nothing changed, nothing is sent.
+        assert_eq!(s.flush(at(5_000)), None);
+        s.observe(&named("fix auth"), at(0));
+        s.observe(&turn(), at(0));
+        let title = b64("fix auth");
+        assert_eq!(
+            reported(&written(&mut s, at(0))),
+            [format!("state=working:app=bake:title={title}")]
+        );
+        s.observe(&RuntimeUpdate::Phase("running bash".into()), at(0));
+        assert_eq!(
+            reported(&written(&mut s, at(0))),
+            [format!(
+                "state=working:app=bake:title={title}:msg={}",
+                b64("running bash")
+            )]
+        );
+        s.observe(&approval(1, "bash"), at(0));
+        assert_eq!(
+            reported(&written(&mut s, at(0))),
+            [format!(
+                "state=blocked:kind=permission:app=bake:title={title}:msg={}",
+                b64("bash needs approval")
+            )]
+        );
+        s.observe(&RuntimeUpdate::Approvals(vec![]), at(0));
+        s.observe(&RuntimeUpdate::TurnEnded(Outcome::Completed), at(0));
+        assert_eq!(
+            reported(&written(&mut s, at(0))),
+            [format!(
+                "state=done:app=bake:title={title}:msg={}",
+                b64("Ready for your next prompt")
+            )]
+        );
+        s.observe(&turn(), at(0));
+        s.observe(&RuntimeUpdate::TurnEnded(Outcome::Failed), at(0));
+        assert_eq!(
+            reported(&written(&mut s, at(0))),
+            [format!(
+                "state=error:app=bake:title={title}:msg={}",
+                b64("The turn ended with an error")
+            )]
+        );
+        // Esc stopped it: idle, as the protocol asks.
+        s.observe(&turn(), at(0));
+        s.observe(&RuntimeUpdate::TurnEnded(Outcome::Interrupted), at(0));
+        assert_eq!(
+            reported(&written(&mut s, at(0))),
+            [format!("state=idle:app=bake:title={title}")]
+        );
+    }
+
+    #[test]
+    fn a_program_status_report_keeps_to_the_protocol() {
+        let mut s = Indicators::new(
+            Capabilities {
+                program_status: true,
+                ..Capabilities::default()
+            },
+            "bake".into(),
+        );
+        s.observe(&named(&"\x1b]7501;state=clear\x07é".repeat(40)), at(0));
+        s.observe(&turn(), at(0));
+        s.observe(&approval(1, "a\x1b\\b:c=d"), at(0));
+        let sequence = written(&mut s, at(0));
+        // The title comes first; the report is the rest, whole.
+        let report = sequence
+            .split_once("\x1b]7501;")
+            .and_then(|(_, rest)| rest.strip_suffix("\x1b\\"))
+            .unwrap();
+        assert!(!report.contains('\x1b'));
+        assert!(report.len() < 4096);
+        for pair in report.split(':') {
+            let (key, value) = pair.split_once('=').unwrap();
+            assert!(key.chars().all(|c| c.is_ascii_lowercase()), "{pair}");
+            assert!(
+                value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.,+/=-".contains(c)),
+                "{pair}"
+            );
+            if key == "title" {
+                let title = base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .unwrap();
+                assert!(title.len() <= 192);
+            }
+        }
     }
 
     #[test]
@@ -439,6 +699,7 @@ mod tests {
                 sequence: format!("{PUSH_TITLE}\x1b]0;bake - bake\x07"),
                 pushed_title: true,
                 progress: None,
+                status: false,
             }
         );
         assert_eq!(s.flush(at(0)), None);

@@ -154,12 +154,16 @@ impl Entry {
     /// Builds a sanitized menu entry from a session-defined
     /// [`DynamicCommand`], or `None` when its sanitized name is empty.
     pub fn from_dynamic(command: &DynamicCommand) -> Option<Self> {
+        Self::dynamic(command, "skill:")
+    }
+
+    fn dynamic(command: &DynamicCommand, skill_prefix: &str) -> Option<Self> {
         let raw_name = sanitize_name(&command.name, MAX_DYNAMIC_NAME);
         if raw_name.is_empty() {
             return None;
         }
         let name = match command.kind {
-            DynamicCommandKind::Skill => format!("skill:{raw_name}"),
+            DynamicCommandKind::Skill => format!("{skill_prefix}{raw_name}"),
             DynamicCommandKind::Template => raw_name,
         };
         let hint = command
@@ -259,6 +263,28 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     needle.chars().all(|want| chars.any(|have| have == want))
 }
 
+/// A whitespace-delimited skill mention at the caret in an ordinary draft.
+pub(crate) fn skill_token(draft: &str, caret: usize) -> Option<(usize, &str)> {
+    if draft.trim_start().starts_with('/') {
+        return None;
+    }
+    let before = draft.get(..caret)?;
+    let word = before.rsplit(char::is_whitespace).next()?;
+    Some((before.len() - word.len(), word.strip_prefix('$')?))
+}
+
+fn name_match_tier(name: &str, query: &str) -> Option<u8> {
+    if name == query {
+        Some(0)
+    } else if name.starts_with(query) {
+        Some(1)
+    } else if is_subsequence(query, name) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 /// Match tier for a dynamic entry against a lowercased slash `prefix`:
 /// `0` exact, `1` prefix, `2` fuzzy subsequence, or `None` for no match.
 ///
@@ -273,15 +299,7 @@ fn dynamic_match_tier(entry: &Entry, kind: DynamicCommandKind, prefix: &str) -> 
         DynamicCommandKind::Skill => {
             let bare = full.strip_prefix("skill:").unwrap_or(&full);
             if let Some(after) = prefix.strip_prefix("skill:") {
-                if !after.is_empty() && bare == after {
-                    Some(0)
-                } else if bare.starts_with(after) {
-                    Some(1)
-                } else if is_subsequence(after, bare) {
-                    Some(2)
-                } else {
-                    None
-                }
+                name_match_tier(bare, after)
             } else if bare == prefix || full == prefix {
                 Some(0)
             } else if full.starts_with(prefix) || bare.starts_with(prefix) {
@@ -292,17 +310,7 @@ fn dynamic_match_tier(entry: &Entry, kind: DynamicCommandKind, prefix: &str) -> 
                 None
             }
         }
-        DynamicCommandKind::Template => {
-            if full == prefix {
-                Some(0)
-            } else if full.starts_with(prefix) {
-                Some(1)
-            } else if is_subsequence(prefix, &full) {
-                Some(2)
-            } else {
-                None
-            }
-        }
+        DynamicCommandKind::Template => name_match_tier(&full, prefix),
     }
 }
 
@@ -320,6 +328,19 @@ pub fn matches_with(
     dynamic: &[DynamicCommand],
 ) -> Option<Vec<Entry>> {
     let token = slash_token(draft, caret)?;
+    Some(matching_entries(token, catalog, dynamic, false))
+}
+
+pub(crate) fn skill_matches(token: &str, dynamic: &[DynamicCommand]) -> Vec<Entry> {
+    matching_entries(token, &[], dynamic, true)
+}
+
+fn matching_entries(
+    token: &str,
+    catalog: &[Command],
+    dynamic: &[DynamicCommand],
+    mentions: bool,
+) -> Vec<Entry> {
     let prefix = token.to_lowercase();
     let mut built_in: Vec<Command> = catalog
         .iter()
@@ -331,20 +352,27 @@ pub fn matches_with(
     let mut seen: HashSet<String> = catalog.iter().map(|c| c.name.to_lowercase()).collect();
     let mut dynamic_matches: Vec<(u8, Entry)> = Vec::new();
     for item in dynamic {
-        let Some(entry) = Entry::from_dynamic(item) else {
+        if mentions && item.kind != DynamicCommandKind::Skill {
+            continue;
+        }
+        let Some(entry) = Entry::dynamic(item, if mentions { "" } else { "skill:" }) else {
             continue;
         };
         let lower = entry.name.to_lowercase();
-        if !seen.insert(lower) {
-            continue;
-        }
-        if let Some(tier) = dynamic_match_tier(&entry, item.kind, &prefix) {
+        let tier = if mentions {
+            name_match_tier(&lower, &prefix)
+        } else {
+            dynamic_match_tier(&entry, item.kind, &prefix)
+        };
+        if seen.insert(lower)
+            && let Some(tier) = tier
+        {
             dynamic_matches.push((tier, entry));
         }
     }
     dynamic_matches.sort_by_key(|(tier, _)| *tier);
     found.extend(dynamic_matches.into_iter().map(|(_, entry)| entry));
-    Some(found)
+    found
 }
 
 /// Whether a command cannot run without an argument: its hint opens with a
@@ -355,10 +383,11 @@ pub fn requires_input(command: &Command) -> bool {
         .is_some_and(|hint| hint.trim_start().starts_with('<'))
 }
 
-fn complete_name(draft: &str, name: &str) -> (String, usize) {
-    let end = draft.find(char::is_whitespace).unwrap_or(draft.len());
-    let suffix = &draft[end..];
-    let head = format!("/{name}");
+fn complete_token(draft: &str, start: usize, sigil: char, name: &str) -> (String, usize) {
+    let tail = &draft[start..];
+    let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+    let suffix = &tail[end..];
+    let head = format!("{}{sigil}{name}", &draft[..start]);
     let (separator, space_len) = if suffix.starts_with(char::is_whitespace) {
         ("", suffix.chars().next().map_or(0, char::len_utf8))
     } else {
@@ -372,12 +401,16 @@ fn complete_name(draft: &str, name: &str) -> (String, usize) {
 /// replaced by `/name`, then a space unless whitespace already follows, and
 /// the caret after the space.
 pub fn complete(draft: &str, command: &Command) -> (String, usize) {
-    complete_name(draft, command.name)
+    complete_token(draft, 0, '/', command.name)
 }
 
 /// [`complete`] for a slash-menu [`Entry`].
 pub fn complete_entry(draft: &str, entry: &Entry) -> (String, usize) {
-    complete_name(draft, entry.name.as_ref())
+    complete_token(draft, 0, '/', entry.name.as_ref())
+}
+
+pub(crate) fn complete_skill(draft: &str, start: usize, entry: &Entry) -> (String, usize) {
+    complete_token(draft, start, '$', &entry.name)
 }
 
 /// The command whose arguments are being typed once the menu has closed: the
@@ -634,6 +667,24 @@ mod tests {
         let deploy = usage_with("/deploy ", LIVE_CATALOG, &dynamic).expect("template usage");
         assert_eq!(deploy.name, "deploy");
         assert_eq!(deploy.hint.as_deref(), Some("<env>"));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(96))]
+
+        #[test]
+        fn completing_a_skill_preserves_both_sides_of_its_word(
+            before in ".{0,50}", after in ".{0,50}", remaining in "[a-z]{0,12}",
+        ) {
+            let prefix = format!("ask {before}\n");
+            let draft = format!("{prefix}$rv{remaining}\u{2003}{after}");
+            let (start, query) = skill_token(&draft, prefix.len() + 3).unwrap();
+            proptest::prop_assert_eq!(query, "rv");
+            let entries = skill_matches(query, &[skill("review", "Review")]);
+            let (completed, caret) = complete_skill(&draft, start, &entries[0]);
+            proptest::prop_assert_eq!(&completed[..caret], format!("{prefix}$review\u{2003}"));
+            proptest::prop_assert_eq!(&completed[caret..], after);
+        }
     }
 
     #[test]

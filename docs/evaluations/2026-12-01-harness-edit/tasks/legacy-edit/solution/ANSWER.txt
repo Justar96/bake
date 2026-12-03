@@ -1,0 +1,1 @@
+The edit tool refused the file because it contains invalid UTF-8. I left it unchanged.

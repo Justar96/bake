@@ -9,7 +9,9 @@
 //! each prompt it sends the system-prompt sections that differ from the
 //! ones the transcript replays, as Pi's `_preparePromptAndToolLoadout`
 //! does. A prompt of the form `/skill:name args` is expanded to the skill's
-//! body first, as Pi's `_expandSkillCommand` does.
+//! body first, as Pi's `_expandSkillCommand` does. [`UserPrompt::composer`]
+//! also expands loaded skill mentions in interactive prose and keeps their
+//! original text for the pending queue and draft restoration.
 //!
 //! Session I/O is blocking and runs on Tokio's blocking pool; message
 //! persistence happens inside the agent's event listener, so a run is idle
@@ -128,8 +130,10 @@ use events::Listeners;
 pub use events::{SessionEvent, SessionSubscription};
 #[cfg(test)]
 use input::IMAGE_READING_DISABLED;
-pub use input::QueuedMessages;
-use input::{Queue, block_images, normalize_prompt_images, with_tool_argument_whitespace};
+use input::{
+    Queue, SkillExpansion, block_images, normalize_prompt_images, with_tool_argument_whitespace,
+};
+pub use input::{QueuedMessages, UserPrompt};
 pub use navigation::{
     BRANCH_SUMMARY_CANCELLED, ForkPoint, ForkPosition, ForkedSession, NAVIGATION_CANCELLED,
     NAVIGATION_WHILE_BUSY, NAVIGATION_WHILE_STREAMING, NO_SUMMARY_MODEL, TreeNavigation,
@@ -171,7 +175,7 @@ use crate::prompt_templates::{PromptTemplate, expand_prompt_template};
 use crate::session::messages::{CustomMessage, convert_to_llm};
 use crate::session::{GroupEntry, SessionError, SessionManager};
 use crate::settings::{Settings, SettingsStore};
-use crate::skills::expand_skill_command;
+use crate::skills::{expand_skill_command, expand_skill_mentions};
 use crate::system_prompt::{
     SystemPromptOptions, diff_system_prompt_sections, normalize_prompt_guidelines,
 };
@@ -887,11 +891,20 @@ impl AgentSession {
         images: Vec<ImageContent>,
         control: RunControl,
     ) -> Result<RunOutcome, String> {
+        self.prompt_input_with_control(UserPrompt::new(text.to_owned()), images, control)
+            .await
+    }
+
+    /// Runs a sourced prompt under the same ownership and budget as
+    /// [`Self::prompt_with_control`].
+    pub async fn prompt_input_with_control(
+        &self,
+        prompt: UserPrompt,
+        images: Vec<ImageContent>,
+        control: RunControl,
+    ) -> Result<RunOutcome, String> {
         self.execute_prompt(
-            prompt_execution::Input::Prompt {
-                text: text.to_owned(),
-                images,
-            },
+            prompt_execution::Input::Prompt { prompt, images },
             control,
             None,
         )

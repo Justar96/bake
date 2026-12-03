@@ -792,16 +792,34 @@ impl State {
             .unwrap_or(0)
     }
 
-    /// The slash menu, while the draft up to the caret is a leading slash
-    /// token and Esc has not closed it there.
+    /// The command or skill menu at the caret, until Esc dismisses it.
     pub fn menu(&self) -> Option<Menu> {
+        self.composer_menu().map(|(menu, _)| menu)
+    }
+
+    /// A mention menu also carries the byte offset of the token Tab replaces.
+    pub(crate) fn composer_menu(&self) -> Option<(Menu, Option<usize>)> {
         // A live session lists the commands it runs plus its skills and
         // prompt templates; the preview, its sample catalog only.
         let (draft, caret) = self.menu_here()?;
-        let entries =
-            completion::matches_with(draft, caret, self.catalog(), self.dynamic_commands())?;
+        let (entries, mention_start) = if let Some((start, query)) =
+            completion::skill_token(draft, caret)
+        {
+            if !self.live || self.file_token().is_some() {
+                return None;
+            }
+            (
+                completion::skill_matches(query, self.dynamic_commands()),
+                Some(start),
+            )
+        } else {
+            (
+                completion::matches_with(draft, caret, self.catalog(), self.dynamic_commands())?,
+                None,
+            )
+        };
         let selected = self.remembered(entries.iter().map(|c| c.name.as_ref()));
-        Some(Menu { entries, selected })
+        Some((Menu { entries, selected }, mention_start))
     }
 
     /// The commands the slash menu lists.
@@ -834,10 +852,6 @@ impl State {
     /// the menu there.
     fn file_token(&self) -> Option<(mention::AtToken, usize)> {
         let (draft, caret) = self.menu_here()?;
-        if completion::matches_with(draft, caret, self.catalog(), self.dynamic_commands()).is_some()
-        {
-            return None;
-        }
         let token = mention::active_at_token(draft, caret)?;
         let end = mention::token_end(draft, caret, &token)?;
         Some((token, end))
@@ -2166,7 +2180,7 @@ fn key(state: &mut State, input: KeyInput) -> Vec<Effect> {
 /// when the key is the composer's: without a menu, or Enter on a bare `/`
 /// with nothing to choose, which the composer submits.
 fn menu_key(state: &mut State, bound: Option<Action>) -> bool {
-    let Some(menu) = state.menu() else {
+    let Some((menu, mention_start)) = state.composer_menu() else {
         return false;
     };
     let choice = menu.entries.get(menu.selected).cloned();
@@ -2190,14 +2204,23 @@ fn menu_key(state: &mut State, bound: Option<Action>) -> bool {
         }
         Some(Action::Complete) => {
             if let Some(choice) = choice {
-                let (text, caret) = completion::complete_entry(state.draft.text(), &choice);
-                state.draft.replace(&text, caret);
+                let (text, caret) = match mention_start {
+                    Some(start) => completion::complete_skill(state.draft.text(), start, &choice),
+                    None => completion::complete_entry(state.draft.text(), &choice),
+                };
+                if text.len() > crate::editor::MAX_DRAFT_BYTES {
+                    state.notice = Some(Notice::DraftLimit);
+                } else {
+                    state.draft.replace(&text, caret);
+                }
             }
             true
         }
-        // Enter takes the selected command: one that needs an argument (or a
+        // Enter sends an inline mention as typed. For the slash menu, it
+        // takes the selected command: one that needs an argument (or a
         // skill) is filled in to type it, and any other is submitted as its
         // name.
+        Some(Action::Submit) if mention_start.is_some() => false,
         Some(Action::Submit) => {
             let Some(choice) = choice else {
                 return state.draft.text() == "/";
@@ -2521,6 +2544,30 @@ fn input_history(transcript: &Transcript) -> Vec<String> {
         .rev()
         .filter_map(|row| match row {
             transcript::Row::User(text) if !text.trim().is_empty() => Some(text.clone()),
+            transcript::Row::SkillPrompt { prompt, skills, .. } => {
+                if let [skill] = skills.as_slice() {
+                    // A saved slash invocation holds only its arguments. Restore its
+                    // command unless the draft already invokes the same skill inline.
+                    let mention = format!("${}", skill.name);
+                    let mut mentions = prompt
+                        .split_whitespace()
+                        .filter(|word| word.starts_with('$'))
+                        .peekable();
+                    let inline = !prompt.trim_start().starts_with('/')
+                        && !prompt.contains("@\"")
+                        && mentions.peek().is_some()
+                        && mentions.all(|word| word == mention);
+                    if !inline {
+                        let mut command = format!("/skill:{}", skill.name);
+                        if !prompt.is_empty() {
+                            command.push(' ');
+                            command.push_str(prompt);
+                        }
+                        return Some(command);
+                    }
+                }
+                Some(prompt.clone())
+            }
             _ => None,
         })
         .collect()
@@ -3680,6 +3727,37 @@ mod tests {
         assert_eq!(
             submitted(press(&mut state, Key::Enter)),
             [Submission::FollowUp("/thinking".into())]
+        );
+    }
+
+    #[test]
+    fn history_recalls_skill_invocations_as_editable_prompts() {
+        let skill = transcript::InvokedSkill {
+            name: "review".into(),
+            location: "/skills/review.md".into(),
+            instructions: "Review the changes.".into(),
+        };
+        let rows = [
+            "",
+            "check the tests",
+            "use $review here",
+            "/model args",
+            r#"read @"my $review notes""#,
+        ]
+        .map(|prompt| transcript::Row::SkillPrompt {
+            prompt: prompt.into(),
+            skills: vec![skill.clone()],
+            images: 0,
+        });
+        assert_eq!(
+            input_history(&Transcript::new(rows.into())),
+            [
+                r#"/skill:review read @"my $review notes""#,
+                "/skill:review /model args",
+                "use $review here",
+                "/skill:review check the tests",
+                "/skill:review",
+            ]
         );
     }
 

@@ -4,6 +4,16 @@ Notable changes to Bake. `bake` compiles this file in, and `/changelog` shows it
 
 ## [Unreleased]
 
+- Type `$` in the interactive composer to find and mention a skill by name. Each invocation appears as a compact transcript card that expands to show its path and instructions. Bash and other text action previews now fit within 16 terminal rows, with Ctrl+O to expand them.
+
+- Targeted edits reject files with invalid UTF-8 before changing any bytes. Sessions suggest running Bake’s documentation command only when a shell is available directly or through codemode.
+
+- Bake stops before opening a session if it cannot read the existing `settings.json` as a UTF-8 JSON object. This prevents a damaged settings file from selecting the full-access default.
+
+- Rex shows Bake's state. Bake reports `working`, `blocked`, `done`, `error`, or `idle` through the Program Status Protocol (OSC 7501) to Rex and any other terminal that answers its query. Ghostty is also recognised over SSH when `TERM` falls back to `xterm-256color`. On Linux and macOS, Bake asks the terminal once at startup what it supports. Older terminals ignore the questions they do not know (`bake docs cli`).
+
+- The opening header's wordmark uses bakery colours: golden crust, baked orange, and a burnt edge, or baked orange on 16-colour terminals. On a terminal, `bake update` now shows its progress on one line: checking, a download bar with megabytes received, and the self-check. The installer marks each step in burnt orange and shows curl's progress bar while it downloads. Redirected output is unchanged (`bake docs update`).
+
 ## [0.4.11] - 2026-11-21
 
 Bake 0.4.11 draws Mermaid written for a browser and sharper SVG images, tidies the crew panel, tasks tray, status line, and `ask_user` dialog, lists skills in the slash menu, gives team sessions callsigns from a pool, adds `/session context`, shortens the default system prompt, and keeps copied and pasted text as written.

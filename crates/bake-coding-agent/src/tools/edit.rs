@@ -1,7 +1,7 @@
 //! The `edit` tool, ported from Pi `src/core/tools/edit.ts` (v1.1.0; see
 //! the crate's `NOTICE`).
 //!
-//! The file is read as UTF-8 with replacement characters, its BOM set
+//! The file is validated as UTF-8 before any mutation, its BOM set
 //! aside and its line endings normalized to `\n`; every edit is matched
 //! against that original as [`apply_edits_to_normalized_content`] does, and
 //! the result is written back with the BOM and the file's first line ending.
@@ -16,6 +16,7 @@
 //!
 //! # Deviations from Pi
 //!
+//! - Invalid UTF-8 is refused so a targeted edit preserves unrelated bytes.
 //! - A file larger than [`MAX_EDIT_FILE_BYTES`] is refused before it is
 //!   read; Pi reads files of any size.
 //! - Pi's pluggable `EditOperations` are not ported; [`execute_guarded`]
@@ -282,11 +283,16 @@ fn edit_file(
             MAX_EDIT_FILE_BYTES / (1024 * 1024)
         ));
     }
-    let raw = String::from_utf8_lossy(&bytes);
+    let raw = std::str::from_utf8(&bytes).map_err(|error| {
+        format!(
+            "Could not edit file: {path}. Invalid UTF-8 at byte {}. The file was left unchanged.",
+            error.valid_up_to()
+        )
+    })?;
     check()?;
     let (bom, content) = match raw.strip_prefix('\u{FEFF}') {
         Some(rest) => ("\u{FEFF}", rest),
-        None => ("", &raw[..]),
+        None => ("", raw),
     };
     let ending = detect_line_ending(content);
     let normalized = normalize_to_lf(content);

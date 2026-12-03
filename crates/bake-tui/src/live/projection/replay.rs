@@ -31,7 +31,7 @@ pub fn replay(messages: &[AgentMessage]) -> Vec<Row> {
     let mut rows = Vec::new();
     for message in messages {
         if let Some(user) = message.as_user() {
-            rows.push(Row::User(user_text(&user.content)));
+            rows.push(user_row(&user.content));
         } else if let Some(assistant) = message.as_assistant() {
             let failure = match assistant.stop_reason {
                 StopReason::Aborted => Some(ABORTED.to_owned()),

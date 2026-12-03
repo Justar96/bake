@@ -881,11 +881,12 @@ mod tests {
                 "  │ ✗ bash  {}".to_owned(),
                 format!("  │   {}", "x".repeat(34)),
                 format!("  │   {}", "x".repeat(34)),
-                "  │   ⋯ 15 more lines".to_owned(),
+                "  │ ⋯ more rows".to_owned(),
             ]
         );
-        // Each call takes its row, two of error, and the count.
-        assert_eq!(lines.len(), 2 + CALL_PREVIEW_COUNT * 4);
+        // The total card limit also applies across calls.
+        assert_eq!(lines.len(), 14);
+        assert_eq!(lines.last().unwrap(), "  │   ⋯ 15 more lines");
         // A count that would stand for one row is that row.
         let mut short = script(CallState::Failed);
         short.calls = vec![NestedCall {
@@ -947,15 +948,15 @@ mod tests {
         long.output = (1..=10_000).map(|n| format!("{n:0>40}")).collect();
         long.full_output_path = Some("/tmp/out.txt".into());
         let lines = render(long.clone(), 40, PLAIN);
-        assert_eq!(lines.len(), 1 + 11 + 1 + 6 + 1);
+        assert_eq!(lines.len(), 14);
         assert_eq!(lines[1], "  │     1  /* opened");
-        assert_eq!(lines[10], "  │    10  step10();");
-        assert_eq!(lines[11], "  │ ⋯ 9990 more lines");
-        assert_eq!(lines[13], format!("  │ {}", "0".repeat(36)));
-        assert_eq!(lines[14], "  │ 0001");
-        assert_eq!(lines[16], "  │ 0002");
-        assert_eq!(lines[18], "  │ ⋯ 19995 more lines");
-        assert_eq!(lines[19], "  │ Full output: /tmp/out.txt");
+        assert_eq!(lines[5], "  │     5  step5();");
+        assert_eq!(lines[6], "  │ ⋯ more rows");
+        assert_eq!(lines[7], format!("  │ {}", "0".repeat(36)));
+        assert_eq!(lines[8], "  │ 0001");
+        assert_eq!(lines[10], "  │ 0002");
+        assert_eq!(lines[12], "  │ ⋯ 19995 more lines");
+        assert_eq!(lines[13], "  │ Full output: /tmp/out.txt");
         // Lexed in order: the comment the first line opens colours the next.
         let colour = Look {
             tones: Tones::TrueColor,
