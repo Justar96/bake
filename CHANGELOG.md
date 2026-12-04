@@ -4,6 +4,10 @@ Notable changes to Bake. `bake` compiles this file in, and `/changelog` shows it
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-04
+
+Bake 0.4.13 shows a question the model asks as waiting for you in Rex, Herdr, and the terminal title, and opens with a simpler header.
+
 - **Questions show as waiting for you.** While a question the model asked waits for your answer, Bake reports `blocked` with `kind=question` to Rex and other Program Status Protocol terminals, `blocked` to Herdr, marks the terminal title with `?`, pauses the progress bar, and sends a desktop notification where those are on. Before, a question read as `working` (`bake docs cli`).
 - **A simpler opening header.** The header drops its `directory`, `session`, and `access` labels. Under the wordmark, the working directory sits beside the session in plain words (`new session`, or `resumed · 6 prompts · 2h ago`), the access tags line up with the margin, and the rotating tip sits below them after a blank row.
 
