@@ -8,6 +8,8 @@ Notable changes to Bake. `bake` compiles this file in, and `/changelog` shows it
 
 - Targeted edits reject files with invalid UTF-8 before changing any bytes. Sessions suggest running Bake’s documentation command only when a shell is available directly or through codemode.
 
+- The `write` tool no longer replaces a file that changed after the session last read or wrote it. If you, a formatter, or a command changed the file, the file is left as it is and the model is shown the current contents before it writes again (`bake docs cli`).
+
 - Bake stops before opening a session if it cannot read the existing `settings.json` as a UTF-8 JSON object. This prevents a damaged settings file from selecting the full-access default.
 
 - Rex shows Bake's state. Bake reports `working`, `blocked`, `done`, `error`, or `idle` through the Program Status Protocol (OSC 7501) to Rex and any other terminal that answers its query. Ghostty is also recognised over SSH when `TERM` falls back to `xterm-256color`. On Linux and macOS, Bake asks the terminal once at startup what it supports. Older terminals ignore the questions they do not know (`bake docs cli`).

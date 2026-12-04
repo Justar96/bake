@@ -408,8 +408,13 @@ mod ownership_tests {
             .iter()
             .map(|name| create_tool_definition(name, cwd, &options).unwrap())
             .collect();
-        let sandboxed =
-            owned_sandbox_file_tools(native.clone(), cwd, &permissions, Some(owner.clone()));
+        let sandboxed = owned_sandbox_file_tools(
+            native.clone(),
+            cwd,
+            &permissions,
+            Some(owner.clone()),
+            &options.files,
+        );
         native
             .into_iter()
             .map(|definition| (definition.name().to_owned(), definition.tool))

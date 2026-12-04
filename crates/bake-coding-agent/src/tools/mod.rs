@@ -6,6 +6,7 @@
 //! | [`read`], [`write`](mod@write), [`edit`], [`ls`], [`find`], [`grep`] | `src/core/tools/{read,write,edit,ls,find,grep}.ts` |
 //! | [`edit_diff`] | `src/core/tools/edit-diff.ts`, with jsdiff 8.0.4's line diff and patch |
 //! | [`edit_closest`] | Bake's own: the closest text a failed `edit`'s error names |
+//! | [`file_versions`] | Bake's own: what a session last saw of each file, so `write` does not replace a change it never saw |
 //! | [`path_utils`] | `src/core/tools/path-utils.ts`, `src/utils/paths.ts` |
 //! | [`definition`] | `src/core/tools/tool-definition-wrapper.ts` |
 //! | [`index`] | `src/core/tools/index.ts`, and the tool selection of `settings-manager.ts`, `sdk.ts`, and `mcp-servers.ts` |
@@ -17,8 +18,9 @@
 //!
 //! Every tool is a [`bake_agent::AgentTool`] whose names, descriptions,
 //! schemas, results, and errors are Pi's, except where Bake adds to an
-//! error: the closest text of a failed `edit` and `bash`'s refusal of a
-//! `timeout` of 0 or less. Blocking file work runs on
+//! error: the closest text of a failed `edit`, `bash`'s refusal of a
+//! `timeout` of 0 or less, and `write`'s refusal to replace a file that
+//! changed since the session last saw it ([`file_versions`]). Blocking file work runs on
 //! Tokio's blocking pool and is awaited, aborted or not; `write` and `edit`
 //! run inside the file's mutation queue. Tools built through
 //! [`index::ToolsOptions::owner`] put that work under the session's
@@ -37,6 +39,7 @@ pub mod edit;
 pub mod edit_closest;
 pub mod edit_diff;
 pub mod file_mutation_queue;
+pub mod file_versions;
 pub mod find;
 pub mod grep;
 pub mod image;

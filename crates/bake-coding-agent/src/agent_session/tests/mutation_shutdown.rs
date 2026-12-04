@@ -58,6 +58,7 @@ async fn hard_shutdown_keeps_sandboxed_mutation_owned(name: &str, args: Value, o
         dir.path(),
         &permissions,
         Some(work.clone()),
+        &Default::default(),
     )
     .pop()
     .unwrap();

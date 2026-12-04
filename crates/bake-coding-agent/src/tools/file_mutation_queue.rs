@@ -43,7 +43,9 @@ pub fn with_file_mutation_queue<T>(
         .run(|| mutation_key(file_path), operation)
 }
 
-fn mutation_key(path: &Path) -> io::Result<PathBuf> {
+/// The key of `path`'s queue: its resolved form when it exists, else its
+/// lexical absolute path.
+pub(crate) fn mutation_key(path: &Path) -> io::Result<PathBuf> {
     // path.resolve does not expand '~' or shell paths; the tool owns that step.
     let absolute = if path.is_absolute() {
         path.to_owned()

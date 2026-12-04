@@ -7,8 +7,13 @@
 //! ([`crate::tools::index::ToolsOptions::owner`]). Pi's pluggable
 //! `WriteOperations` are not ported;
 //! [`execute_guarded`] is Bake's seam for the sandbox's containment check.
+//!
+//! Unlike Pi, a write over a file that changed since the session last read
+//! or wrote it is refused, and the file left as it is
+//! ([`crate::tools::file_versions`]). The refusal shows a file that fits a
+//! `read` result, which then counts as seen.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use bake_agent::{AgentTool, AgentToolResult, ToolReplay};
@@ -16,12 +21,14 @@ use bake_ai::{AbortSignal, ConstrainedSampling, StrictPreference};
 use serde_json::{Value, json};
 
 use crate::tools::definition::{
-    ABORTED, MutationGuard, ToolDefinition, boxed, mutation_target, run_blocking, string_arg,
-    target_error, text_result,
+    ABORTED, MutationGuard, MutationTarget, ToolDefinition, boxed, mutation_target, run_blocking,
+    string_arg, target_error, text_result,
 };
 use crate::tools::file_mutation_queue::with_file_mutation_queue;
+use crate::tools::file_versions::{self, FileVersions};
 use crate::tools::node_error;
 use crate::tools::path_utils::resolve_to_cwd;
+use crate::tools::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 
 /// Pi's `writeToolSystemPromptContribution` snippet.
 pub const WRITE_PROMPT_SNIPPET: &str = "Create or overwrite files";
@@ -50,15 +57,17 @@ fn parameters() -> Value {
 /// end before it treats the file as settled or ends the runtime: dropping
 /// the future does not stop the write, and nothing waits for it.
 pub fn create_write_tool_definition(cwd: &Path) -> ToolDefinition {
-    owned_write_tool_definition(cwd, None)
+    owned_write_tool_definition(cwd, None, FileVersions::new())
 }
 
 /// [`create_write_tool_definition`] whose blocking work `owner` owns: its
 /// close waits for a call's write, even one whose run was dropped, and a
-/// call made once it is closing is refused.
+/// call made once it is closing is refused. `files` is the session's
+/// record of what it last saw of each file.
 pub(crate) fn owned_write_tool_definition(
     cwd: &Path,
     owner: Option<crate::owned_work::WorkGate>,
+    files: FileVersions,
 ) -> ToolDefinition {
     let cwd = cwd.to_path_buf();
     let mut tool = AgentTool::new(
@@ -73,6 +82,7 @@ pub(crate) fn owned_write_tool_definition(
                 signal,
                 None,
                 owner.clone(),
+                files.clone(),
             ))
         },
     );
@@ -105,16 +115,18 @@ pub async fn execute_guarded(
     signal: Option<AbortSignal>,
     guard: Option<MutationGuard>,
 ) -> Result<AgentToolResult, String> {
-    execute_owned(cwd, args, signal, guard, None).await
+    execute_owned(cwd, args, signal, guard, None, FileVersions::new()).await
 }
 
-/// [`execute_guarded`] with the blocking work under `owner`.
+/// [`execute_guarded`] with the blocking work under `owner`, checked
+/// against and recorded in `files`.
 pub(crate) async fn execute_owned(
     cwd: PathBuf,
     args: Value,
     signal: Option<AbortSignal>,
     guard: Option<MutationGuard>,
     owner: Option<crate::owned_work::WorkGate>,
+    files: FileVersions,
 ) -> Result<AgentToolResult, String> {
     let path = string_arg(&args, "path");
     let content = string_arg(&args, "content");
@@ -128,7 +140,14 @@ pub(crate) async fn execute_owned(
             }
         };
         let outcome = with_file_mutation_queue(&absolute, || {
-            Ok(write(&absolute, &content, &check, guard.as_ref()))
+            Ok(write(
+                &absolute,
+                &path,
+                &content,
+                &check,
+                guard.as_ref(),
+                &files,
+            ))
         })
         .map_err(|error| node_error::message(&error, "realpath", Some(&absolute)))?;
         outcome?;
@@ -139,15 +158,21 @@ pub(crate) async fn execute_owned(
 
 fn write(
     path: &Path,
+    shown: &str,
     content: &str,
     check: &dyn Fn() -> Result<(), String>,
     guard: Option<&MutationGuard>,
+    files: &FileVersions,
 ) -> Result<(), String> {
     check()?;
     // The guard's target carries every later step, so the call writes what
     // the guard checked.
     let target = mutation_target(guard, path)?;
     let target = target.as_ref();
+    let now = file_versions::current(path);
+    if files.changed(path, now) {
+        return Err(refuse_stale(target, path, shown, now, files));
+    }
     if let Some(dir) = path.parent() {
         target
             .create_parent_dirs()
@@ -158,5 +183,41 @@ fn write(
         .create()
         .and_then(|mut file| file.write_all(content.as_bytes()))
         .map_err(|error| target_error(target, &error, "open", path))?;
+    files.record(path, file_versions::current(path));
     check()
+}
+
+/// The refusal of a write over a file that changed since the session saw
+/// it. A file that fits a `read` result is shown, and its version recorded
+/// as seen, so the model can write again without reading it first.
+fn refuse_stale(
+    target: &dyn MutationTarget,
+    path: &Path,
+    shown: &str,
+    now: Option<file_versions::Version>,
+    files: &FileVersions,
+) -> String {
+    let refusal = format!(
+        "Could not write file: {shown}. It changed after this session last read or wrote it, and was left unchanged."
+    );
+    let mut bytes = Vec::new();
+    let contents = target
+        .open_read()
+        .and_then(|file| {
+            file.take(DEFAULT_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .ok()
+        .filter(|_| bytes.len() <= DEFAULT_MAX_BYTES)
+        .and_then(|_| std::str::from_utf8(&bytes).ok())
+        .filter(|text| text.lines().count() <= DEFAULT_MAX_LINES);
+    match contents {
+        Some(text) => {
+            files.record(path, now);
+            format!(
+                "{refusal} Its current contents follow; to replace them, write it again.\n\n{text}"
+            )
+        }
+        None => format!("{refusal} Read it again, then write or edit it."),
+    }
 }
