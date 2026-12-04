@@ -35,7 +35,8 @@
 //! <https://www.superlogical.com/rex/docs/build/program-status>), sent only
 //! to a terminal that answered its query at startup ([`crate::probe`]), as
 //! Rex does. Bake reports one root record, `app=bake`: `working` while a
-//! turn runs, `blocked` with `kind=permission` while an approval waits,
+//! turn runs, `blocked` with `kind=permission` while an approval waits
+//! or `kind=question` while a question the model asked does,
 //! `done` or `error` once a turn completes or fails, and `idle` otherwise,
 //! including after Esc stops a turn, as the protocol asks. Its `msg` is
 //! [`Lifecycle::detail`] or the outcome, its `title` the session's name,
@@ -56,7 +57,7 @@ use bake_tui_view::runtime::RuntimeUpdate;
 use bake_tui_view::state::Outcome;
 use base64::Engine as _;
 
-use crate::lifecycle::{Activity, Lifecycle, one_line};
+use crate::lifecycle::{Activity, Lifecycle, QUESTION_WAITS, Wait, one_line};
 use crate::probe::Answers;
 
 /// How often progress is sent again while it shows, Pi's keep-alive.
@@ -267,6 +268,8 @@ impl Indicators {
                     self.notify(&format!("{} needs approval", front.tool));
                 }
             }
+            // The desk sends `true` once for each question it starts.
+            RuntimeUpdate::Asking(true) => self.notify(QUESTION_WAITS),
             _ => {}
         }
         self.lifecycle.observe(update);
@@ -301,7 +304,13 @@ impl Indicators {
     fn status_report(&self) -> String {
         let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
         let (state, kind) = match (self.lifecycle.activity(), self.ended) {
-            (Activity::Blocked, _) => ("blocked", Some("permission")),
+            (Activity::Blocked, _) => (
+                "blocked",
+                Some(match self.lifecycle.waiting() {
+                    Some(Wait::Question) => "question",
+                    _ => "permission",
+                }),
+            ),
             (Activity::Working, _) => ("working", None),
             (Activity::Idle, Some(Ended::Done)) => ("done", None),
             (Activity::Idle, Some(Ended::Error)) => ("error", None),
@@ -648,6 +657,46 @@ mod tests {
         assert_eq!(
             reported(&written(&mut s, at(0))),
             [format!("state=idle:app=bake:title={title}")]
+        );
+    }
+
+    // Bake: a question the model asked reports `blocked` with
+    // `kind=question`, never its text; an approval over it reports
+    // `permission`; and an unfocused terminal is told once per question.
+    #[test]
+    fn a_question_reports_its_own_kind_and_notifies_once() {
+        let mut s = Indicators::new(
+            Capabilities {
+                program_status: true,
+                notifications: true,
+                ..Capabilities::default()
+            },
+            "bake".into(),
+        );
+        s.focus(false);
+        s.flush(at(0));
+        s.observe(&turn(), at(0));
+        s.observe(&RuntimeUpdate::Asking(true), at(0));
+        let sequence = written(&mut s, at(0));
+        assert_eq!(
+            reported(&sequence),
+            [format!(
+                "state=blocked:kind=question:app=bake:msg={}",
+                b64("question needs your answer")
+            )]
+        );
+        assert!(sequence.contains("]777;notify;bake - bake;question needs your answer"));
+        s.observe(&approval(1, "bash"), at(0));
+        let sequence = written(&mut s, at(0));
+        assert!(reported(&sequence)[0].starts_with("state=blocked:kind=permission:"));
+        s.observe(&RuntimeUpdate::Approvals(vec![]), at(0));
+        let sequence = written(&mut s, at(0));
+        assert!(reported(&sequence)[0].starts_with("state=blocked:kind=question:"));
+        assert!(!sequence.contains("]777;"));
+        s.observe(&RuntimeUpdate::Asking(false), at(0));
+        assert_eq!(
+            reported(&written(&mut s, at(0))),
+            ["state=working:app=bake"]
         );
     }
 

@@ -187,7 +187,7 @@ pub struct Banner {
     /// What the session may do, as tags: its sandbox mode, its approval
     /// policy, and whether it is offline. None leaves the line out.
     pub access: Vec<Pill>,
-    /// The tip shown under the tags for a while after startup, which the
+    /// The tip shown at the banner's foot for a while after startup, which the
     /// view sets and clears ([`crate::tips`]); `None` leaves the line out.
     pub tip: Option<String>,
 }
@@ -1815,9 +1815,11 @@ fn add_expand_hint(row: &mut Line<'static>, width: usize, hinted: bool) {
     }
 }
 
-/// The banner's lines: a blank row, the wordmark, its version, and the tagline when it
-/// fits, then each detail under a dim label, its value hung beside it, and
-/// the access tags, which flow onto more rows when they do not fit.
+/// The banner's lines: a blank row, the wordmark, its version, and the
+/// tagline when it fits; the directory with the session dim beside it, or
+/// under it when both do not fit; the access tags, which flow onto more rows
+/// when they do not fit; and the tip, set apart by a blank row. No labels:
+/// a path, a session's state, and coloured tags each read as what they are.
 fn present_banner(banner: &Banner, width: usize, look: Look) -> Vec<Line<'static>> {
     let mut title = vec![pad(RAIL)];
     title.extend(wordmark(look));
@@ -1831,35 +1833,52 @@ fn present_banner(banner: &Banner, width: usize, look: Look) -> Vec<Line<'static
     // A blank row above keeps the title off the terminal's top edge, or
     // the shell prompt above it inline.
     let mut lines = vec![Line::default(), Line::from(title)];
-    let [directory, session, access, tip] = copy::BANNER_LABELS;
-    let column = copy::BANNER_LABELS
-        .iter()
-        .map(|label| label.width())
-        .max()
-        .unwrap_or(0)
-        + 2;
-    let label = |name: &str| vec![pad(RAIL), Span::styled(format!("{name:<column$}"), dim())];
-    for (name, value) in [(directory, &banner.directory), (session, &banner.session)] {
+    let directory = clean_line(&banner.directory);
+    let session = clean_line(&banner.session);
+    let beside = format!("{}{session}", copy::BANNER_SEP);
+    if session.is_empty() {
         lines.extend(hang(
-            value,
+            &directory,
             width,
-            RAIL + column,
-            label(name),
-            vec![pad(RAIL + column)],
+            RAIL,
+            vec![pad(RAIL)],
+            vec![pad(RAIL)],
             Style::new(),
+        ));
+    } else if RAIL + directory.width() + beside.width() <= width {
+        lines.push(Line::from(vec![
+            pad(RAIL),
+            Span::raw(directory),
+            Span::styled(beside, dim()),
+        ]));
+    } else {
+        lines.extend(hang(
+            &directory,
+            width,
+            RAIL,
+            vec![pad(RAIL)],
+            vec![pad(RAIL)],
+            Style::new(),
+        ));
+        lines.extend(hang(
+            &session,
+            width,
+            RAIL,
+            vec![pad(RAIL)],
+            vec![pad(RAIL)],
+            dim(),
         ));
     }
     if !banner.access.is_empty() {
-        let start = RAIL + column;
-        let mut row = label(access);
-        let mut at = start;
+        let mut row = vec![pad(RAIL)];
+        let mut at = RAIL;
         for pill in &banner.access {
             let span = tag(&pill.text, pill.tone, look.tones);
-            let gap = usize::from(at > start);
-            if at > start && at + gap + span.width() > width {
+            let gap = usize::from(at > RAIL);
+            if at > RAIL && at + gap + span.width() > width {
                 lines.push(clip_line(Line::from(std::mem::take(&mut row)), width));
-                row.push(pad(start));
-                at = start;
+                row.push(pad(RAIL));
+                at = RAIL;
             } else if gap > 0 {
                 row.push(pad(1));
                 at += 1;
@@ -1870,12 +1889,15 @@ fn present_banner(banner: &Banner, width: usize, look: Look) -> Vec<Line<'static
         lines.push(clip_line(Line::from(row), width));
     }
     if let Some(text) = &banner.tip {
+        let label = copy::BANNER_TIP;
+        let indent = RAIL + label.width() + 2;
+        lines.push(Line::default());
         lines.extend(hang(
             text,
             width,
-            RAIL + column,
-            label(tip),
-            vec![pad(RAIL + column)],
+            indent,
+            vec![pad(RAIL), Span::styled(label, crust(look.tones)), pad(2)],
+            vec![pad(indent)],
             dim(),
         ));
     }
@@ -4764,24 +4786,25 @@ mod tests {
             [
                 "",
                 "  Bake v0.4.2 · code, freshly baked",
-                "  directory  ~/src/app",
-                "  session    resumed · 6 prompts · 2h ago",
-                "  access      workspace-write   approvals ask   offline",
+                "  ~/src/app · resumed · 6 prompts · 2h ago",
+                "   workspace-write   approvals ask   offline",
             ]
         );
-        // Narrow, the tagline goes, a long value hangs under its column, and
-        // the tags flow onto the next row instead of being cut.
+        // The directory reads plain and the session dim beside it.
+        let place = &present(&rows, 0, 80, PLAIN)[2];
+        assert_eq!(place.spans[1].style, Style::new());
+        assert_eq!(place.spans[2].style, dim());
+        // Narrow, the tagline goes, the session moves under the directory,
+        // and the tags flow onto the next row instead of being cut.
         assert_eq!(
             text(&present(&rows, 0, 34, PLAIN)),
             [
                 "",
                 "  Bake v0.4.2",
-                "  directory  ~/src/app",
-                "  session    resumed · 6 prompts",
-                "             · 2h ago",
-                "  access      workspace-write",
-                "              approvals ask",
-                "              offline",
+                "  ~/src/app",
+                "  resumed · 6 prompts · 2h ago",
+                "   workspace-write",
+                "   approvals ask   offline",
             ]
         );
         // Every row stays inside the width, however narrow.
@@ -4795,7 +4818,17 @@ mod tests {
             unreachable!()
         };
         banner.access.clear();
-        assert_eq!(present(&[Row::Banner(banner)], 0, 80, PLAIN).len(), 4);
+        assert_eq!(
+            present(&[Row::Banner(banner.clone())], 0, 80, PLAIN).len(),
+            3
+        );
+        // A directory or session carrying escapes reaches the terminal clean.
+        banner.directory = "~/a\x1b]0;title\x07b".into();
+        banner.session = "new\nsession".into();
+        assert_eq!(
+            text(&present(&[Row::Banner(banner)], 0, 80, PLAIN))[2],
+            "  ~/ab · new session"
+        );
     }
 
     // Bake: a compaction is a ruled mark with the context before and after
@@ -4863,7 +4896,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tip_hangs_dim_under_the_access_tags() {
+    fn a_tip_hangs_dim_at_the_banners_foot() {
         let mut rows = banner_rows();
         let Row::Banner(banner) = &mut rows[0] else {
             unreachable!()
@@ -4871,18 +4904,25 @@ mod tests {
         banner.tip = Some("Shift+Tab cycles the thinking level".into());
         let drawn = present(&rows, 0, 80, PLAIN);
         assert_eq!(
-            text(&drawn).last().map(String::as_str),
-            Some("  tip        Shift+Tab cycles the thinking level")
+            text(&drawn)[4..],
+            ["", "  tip  Shift+Tab cycles the thinking level"]
         );
         let tip = drawn.last().unwrap();
-        assert!(tip.spans.iter().skip(1).all(|span| span.style == dim()));
-        // Narrow, it hangs under its column.
+        assert!(tip.spans.iter().skip(3).all(|span| span.style == dim()));
+        // The label takes the wordmark's crust where there is colour.
+        let ansi = Look {
+            tones: Tones::Ansi,
+            ..PLAIN
+        };
+        let label = present(&rows, 0, 80, ansi).last().unwrap().spans[1].clone();
         assert_eq!(
-            text(&present(&rows, 0, 34, PLAIN))[8..],
-            [
-                "  tip        Shift+Tab cycles",
-                "             the thinking level",
-            ]
+            (label.content.as_ref(), label.style),
+            ("tip", crust(Tones::Ansi))
+        );
+        // Narrow, it hangs under its own text.
+        assert_eq!(
+            text(&present(&rows, 0, 34, PLAIN))[6..],
+            ["", "  tip  Shift+Tab cycles the", "       thinking level"]
         );
     }
 

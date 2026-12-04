@@ -9,9 +9,8 @@ pub const INTRO: &[&str] = &[
 /// The live banner's words beside the title and version.
 pub const BANNER_TAGLINE: &str = "code, freshly baked";
 pub const BANNER_SEP: &str = " · ";
-/// The live banner's detail labels: the working directory, the session,
-/// what the session may do, and the tip it shows for a while.
-pub const BANNER_LABELS: [&str; 4] = ["directory", "session", "access", "tip"];
+/// The label before the tip the live banner shows for a while.
+pub const BANNER_TIP: &str = "tip";
 /// The tips the live banner turns through after startup ([`crate::tips`]).
 /// The first, the scroll keys, always shows first; each fits one row of an
 /// 80-column banner.

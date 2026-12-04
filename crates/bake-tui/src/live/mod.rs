@@ -195,7 +195,7 @@ pub fn access_pills(
 }
 
 /// The banner's session line for `messages`, the transcript a session
-/// opens with, at `now_ms`: `new`, or `resumed`, its prompts, and how long
+/// opens with, at `now_ms`: `new session`, or `resumed`, its prompts, and how long
 /// ago its last message was; `unsaved` adds `not saved`.
 pub fn session_summary(
     messages: &[bake_agent::AgentMessage],
@@ -204,7 +204,7 @@ pub fn session_summary(
 ) -> String {
     let mut parts = Vec::new();
     if messages.is_empty() {
-        parts.push("new".to_owned());
+        parts.push("new session".to_owned());
     } else {
         parts.push("resumed".to_owned());
         let prompts = messages

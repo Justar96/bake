@@ -153,8 +153,9 @@ mod tests {
     #[test]
     fn tips_fit_one_row_of_an_80_column_banner() {
         use unicode_width::UnicodeWidthStr;
-        // The banner's text starts after its rail and label column.
-        let room = 80 - 1 - 2 - 2 - 13;
+        // The tip starts after the banner's rail and its label, the scroll
+        // bar's column to spare.
+        let room = 80 - 1 - 2 - copy::BANNER_TIP.width() - 2;
         for tip in copy::TIPS {
             assert!(tip.width() <= room, "{tip}");
         }
