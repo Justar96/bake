@@ -46,7 +46,7 @@ pub fn active_at_token(draft: &str, caret: usize) -> Option<AtToken> {
     };
     if let Some(quote) = before.rfind('"')
         && let Some(at) = quote.checked_sub(1)
-        && before[at..].starts_with("@\"")
+        && before.as_bytes()[at] == b'@'
         && opens(at)
     {
         return Some(AtToken {
@@ -206,6 +206,7 @@ mod tests {
         assert_eq!(token("mail me@example.com"), None);
         assert_eq!(token("@src done"), None);
         assert_eq!(token("plain"), None);
+        assert_eq!(token("é\" $review"), None);
         // A closed quote reads as a plain token, which the menu then closes,
         // or, holding a space, as none.
         assert_eq!(token("@\"ab\""), Some((0, "\"ab\"".into(), false)));

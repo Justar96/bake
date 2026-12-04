@@ -95,7 +95,7 @@ esac
 echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"toolCall"}},{{"type":"toolCall"}}]}}}}'
 echo '{{"type":"tool_execution_end","toolName":"write","isError":false}}'
 echo '{{"type":"tool_execution_end","toolName":"bash","isError":true}}'
-echo '{{"type":"result","subtype":"success","isError":false,"result":"hello there","error":null,"numTurns":2,"modelCalls":2,"durationMs":1500,"usage":{{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":{tokens}}},"costUsd":0}}'
+echo '{{"type":"result","subtype":"success","isError":false,"result":"hello there","error":null,"numTurns":2,"modelCalls":2,"durationMs":1500,"usage":{{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":{tokens}}},"costUsd":0.25}}'
 "#
     )
 }
@@ -158,6 +158,7 @@ async fn a_paired_run_writes_its_records_and_report() {
         assert_eq!((sample.tool_responses, sample.batched_responses), (1, 1));
         let tokens = if sample.arm == Arm::Base { 1000 } else { 800 };
         assert_eq!(sample.total_tokens, tokens);
+        assert_eq!(sample.cost_usd, 0.25);
     }
     // Each pair's arms start next to each other, the first arm alternating.
     let order: Vec<(u32, Arm)> = samples.iter().map(|s| (s.trial, s.arm)).collect();
@@ -177,7 +178,7 @@ async fn a_paired_run_writes_its_records_and_report() {
         "{report}"
     );
     assert!(
-        report.contains("Passed: base 2/2, candidate 2/2. 2 of 2 pairs measured."),
+        report.contains("Passed: base 2/2, candidate 2/2. 2 of 2 pairs passed in both arms."),
         "{report}"
     );
     assert!(report.contains("Base: `bake 0.0.0-standin`"), "{report}");
@@ -359,13 +360,31 @@ async fn runs_without_a_result_and_failed_checks_are_recorded() {
     let idle = one_sample(&scratch, idle, limit).await;
     assert_eq!(
         (idle.outcome.as_str(), idle.passed, idle.measured),
-        ("success", false, true)
+        ("check_failed", false, true)
     );
     assert_eq!(
         idle.error.as_deref(),
         Some("check.sh exited with 1: done.txt is missing")
     );
     assert_eq!(idle.total_tokens, 40);
+
+    let success = "echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"hello\"}'";
+    for (ending, outcome, code) in [
+        ("exit 7", "process_failed", Some(7)),
+        ("sleep 60", "timed_out", None),
+    ] {
+        let script = format!("#!/bin/sh\n: > done.txt\n{success}\n{ending}\n");
+        let sample = one_sample(&scratch, &script, Duration::from_millis(400)).await;
+        assert_eq!((sample.outcome.as_str(), sample.passed), (outcome, false));
+        let evidence = sample.execution.expect("execution");
+        assert_eq!(evidence.result_subtype.as_deref(), Some("success"));
+        assert_eq!(evidence.check_passed, Some(true));
+        if let Some(code) = code {
+            assert_eq!(evidence.exit_code, Some(code));
+        } else {
+            assert!(evidence.timed_out);
+        }
+    }
 
     // A run that ends in an error is not checked.
     let failed = "#!/bin/sh\n: > done.txt\necho '{\"type\":\"result\",\"subtype\":\"budget_exhausted\",\"result\":\"hello\",\"error\":\"out of calls\",\"modelCalls\":9}'\nexit 1\n";

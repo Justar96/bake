@@ -53,6 +53,7 @@ use super::with_escalation_parameters;
 use crate::owned_work::WorkGate;
 use crate::tools::definition::{MutationGuard, MutationTarget, PathTarget, ToolDefinition};
 use crate::tools::edit::{create_edit_tool_definition, validate_edit_input};
+use crate::tools::file_versions::FileVersions;
 use crate::tools::write::create_write_tool_definition;
 
 /// `tool-fs`'s `sandbox_permissions` description.
@@ -234,15 +235,17 @@ pub fn create_sandboxed_write_tool_definition(
     cwd: &Path,
     permissions: &ToolPermissions,
 ) -> ToolDefinition {
-    owned_sandboxed_write_tool_definition(cwd, permissions, None)
+    owned_sandboxed_write_tool_definition(cwd, permissions, None, FileVersions::new())
 }
 
 /// [`create_sandboxed_write_tool_definition`] whose blocking work `owner`
-/// owns, as [`crate::tools::index::ToolsOptions::owner`] owns `write`'s.
+/// owns, as [`crate::tools::index::ToolsOptions::owner`] owns `write`'s,
+/// checked against the session's record `files`.
 pub(crate) fn owned_sandboxed_write_tool_definition(
     cwd: &Path,
     permissions: &ToolPermissions,
     owner: Option<WorkGate>,
+    files: FileVersions,
 ) -> ToolDefinition {
     let mut definition = create_write_tool_definition(cwd);
     let cwd = cwd.to_path_buf();
@@ -254,6 +257,7 @@ pub(crate) fn owned_sandboxed_write_tool_definition(
             let cwd = cwd.clone();
             let permissions = permissions.clone();
             let owner = owner.clone();
+            let files = files.clone();
             Box::pin(async move {
                 let policy = permissions
                     .engine
@@ -266,6 +270,7 @@ pub(crate) fn owned_sandboxed_write_tool_definition(
                     signal,
                     Some(containment_guard(policy, hint)),
                     owner,
+                    files,
                 )
                 .await
             }) as BoxFuture<'static, _>
@@ -281,15 +286,17 @@ pub fn create_sandboxed_edit_tool_definition(
     cwd: &Path,
     permissions: &ToolPermissions,
 ) -> ToolDefinition {
-    owned_sandboxed_edit_tool_definition(cwd, permissions, None)
+    owned_sandboxed_edit_tool_definition(cwd, permissions, None, FileVersions::new())
 }
 
 /// [`create_sandboxed_edit_tool_definition`] whose blocking work `owner`
-/// owns, as [`crate::tools::index::ToolsOptions::owner`] owns `edit`'s.
+/// owns, as [`crate::tools::index::ToolsOptions::owner`] owns `edit`'s,
+/// recorded in the session's record `files`.
 pub(crate) fn owned_sandboxed_edit_tool_definition(
     cwd: &Path,
     permissions: &ToolPermissions,
     owner: Option<WorkGate>,
+    files: FileVersions,
 ) -> ToolDefinition {
     let mut definition = create_edit_tool_definition(cwd);
     let cwd = cwd.to_path_buf();
@@ -301,6 +308,7 @@ pub(crate) fn owned_sandboxed_edit_tool_definition(
             let cwd = cwd.clone();
             let permissions = permissions.clone();
             let owner = owner.clone();
+            let files = files.clone();
             Box::pin(async move {
                 validate_edit_input(&args)?;
                 let policy = permissions
@@ -314,6 +322,7 @@ pub(crate) fn owned_sandboxed_edit_tool_definition(
                     signal,
                     Some(containment_guard(policy, hint)),
                     owner,
+                    files,
                 )
                 .await
             }) as BoxFuture<'static, _>

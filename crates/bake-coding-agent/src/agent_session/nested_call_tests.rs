@@ -195,6 +195,7 @@ impl Fixture {
                 &ws,
                 &permissions,
                 Some(work.clone()),
+                &Default::default(),
             )
             .into_iter()
             .map(|definition| Arc::new(definition.tool)),

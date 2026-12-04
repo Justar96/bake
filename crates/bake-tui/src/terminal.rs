@@ -27,9 +27,11 @@
 //!
 //! A live session also shows its state on the terminal between frames
 //! ([`crate::indicators`]): the title, progress, and notifications that
-//! Ghostty shows. The loop follows the runtime's updates and the focus
-//! reports the input thread forwards; restoration clears the progress and
-//! puts back the title it saved.
+//! Ghostty shows, and the program status that Rex shows. What the terminal
+//! supports is asked once at startup ([`crate::probe`]). The loop follows
+//! the runtime's updates and the focus reports the input thread forwards;
+//! restoration clears the progress and program status and puts back the
+//! title it saved.
 
 use std::io::{self, Stdout};
 use std::mem::ManuallyDrop;
@@ -242,6 +244,8 @@ const FOCUS: u16 = 1 << 9;
 const PROGRESS: u16 = 1 << 10;
 /// The terminal's own title is on its title stack ([`indicators`]).
 const TITLE: u16 = 1 << 11;
+/// A program status record was reported ([`indicators`]).
+const STATUS: u16 = 1 << 12;
 
 /// Report presses, releases, and the wheel (1000), and motion while a button
 /// is held (1002), in SGR encoding (1006), which has no coordinate limit.
@@ -513,6 +517,9 @@ impl Screen for TerminalSession {
         if output.progress == Some(true) {
             MODES.fetch_or(PROGRESS, Ordering::SeqCst);
         }
+        if output.status {
+            MODES.fetch_or(STATUS, Ordering::SeqCst);
+        }
         self.write(&output.sequence)?;
         if output.progress == Some(false) {
             MODES.fetch_and(!PROGRESS, Ordering::SeqCst);
@@ -562,6 +569,9 @@ fn restore() -> io::Result<()> {
     }
     if modes & PROGRESS != 0 {
         keep(execute!(out, Print(indicators::CLEAR_PROGRESS)));
+    }
+    if modes & STATUS != 0 {
+        keep(execute!(out, Print(indicators::CLEAR_STATUS)));
     }
     if modes & TITLE != 0 {
         keep(execute!(out, Print(indicators::POP_TITLE)));
@@ -684,14 +694,11 @@ fn run(mode: ScreenMode, runtime: Runtime) -> io::Result<PreviewExit> {
     let herdr = matches!(&runtime, Runtime::Live(_))
         .then(crate::herdr::Reporter::from_env)
         .flatten();
-    let mut indicators = match &runtime {
+    // Read now: the port owns the session once it starts. The indicators
+    // are made once the terminal has said what it supports.
+    let settings = match &runtime {
         Runtime::Fixture => None,
-        Runtime::Live(live) => Some(Indicators::new(
-            Capabilities::resolve(env, &live.session.settings()),
-            std::env::current_dir()
-                .map(|cwd| indicators::directory(&cwd))
-                .unwrap_or_default(),
-        )),
+        Runtime::Live(live) => Some(live.session.settings()),
     };
     // The session's rows are read before the terminal changes mode.
     let mut state = match &runtime {
@@ -739,25 +746,38 @@ fn run(mode: ScreenMode, runtime: Runtime) -> io::Result<PreviewExit> {
     // signals stay handled until the terminal is restored.
     let signals = signals::Forwarder::start(sender.clone())?;
     let mut session = TerminalSession::acquire_mode(mode)?;
+    // What the terminal supports, asked once before the input reader
+    // starts ([`crate::probe`]).
+    let images = mode == ScreenMode::Fullscreen;
+    let named = crate::graphics::Protocol::detect(env).filter(|_| images);
+    let wants_graphics = images && named.is_none() && crate::graphics::Protocol::asks(env);
+    #[cfg(unix)]
+    let answered = if crate::probe::may_ask(env) {
+        crate::probe::ask(wants_graphics, Duration::from_millis(200))
+    } else {
+        crate::probe::Answers::default()
+    };
+    #[cfg(not(unix))]
+    let answered = crate::probe::Answers::default();
     // Sharp SVG images on a terminal that shows them: one the environment
-    // names, or one that says so when asked, before the input reader
-    // starts. The cell's size in pixels, which Sixel needs and the others
-    // draw sharper with, comes from the window size or the same answer.
-    if mode == ScreenMode::Fullscreen {
-        let mut protocol = crate::graphics::Protocol::detect(env);
-        let mut cell = crate::graphics::reported_cell();
-        #[cfg(unix)]
-        if (protocol.is_none() || cell.is_none()) && crate::graphics::Protocol::asks(env) {
-            let answer = crate::graphics::probe(Duration::from_millis(200));
-            protocol = protocol.or(answer.protocol);
-            cell = cell.or(answer.cell);
-        }
-        if let Some(graphics) =
-            protocol.and_then(|protocol| crate::graphics::Graphics::new(protocol, cell))
-        {
-            session.show_images(graphics);
-        }
+    // names, or one that says so when asked. The cell's size in pixels,
+    // which Sixel needs and the others draw sharper with, comes from the
+    // window size or the same answers.
+    let protocol = named.or(answered.graphics().filter(|_| wants_graphics));
+    let cell = crate::graphics::reported_cell().or(answered.cell);
+    if let Some(graphics) =
+        protocol.and_then(|protocol| crate::graphics::Graphics::new(protocol, cell))
+    {
+        session.show_images(graphics);
     }
+    let mut indicators = settings.map(|settings| {
+        Indicators::new(
+            Capabilities::resolve(env, &answered, &settings),
+            std::env::current_dir()
+                .map(|cwd| indicators::directory(&cwd))
+                .unwrap_or_default(),
+        )
+    });
     if indicators.as_ref().is_some_and(Indicators::wants_focus) {
         session.report_focus()?;
     }
@@ -2071,6 +2091,7 @@ mod tests {
             Capabilities {
                 progress: true,
                 notifications: true,
+                program_status: false,
             },
             "repo".into(),
         );

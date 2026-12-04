@@ -15,15 +15,17 @@
 
 use std::cmp::Ordering;
 use std::future::Future;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bake_update::UpdateError;
 use bake_update::layout::{Root, detect_root};
 use bake_update::manifest::{host_target, release_target};
 use bake_update::source::Source;
-use bake_update::update::{Outcome, Updater};
+use bake_update::update::{Outcome, Progress, Updater};
 use bake_update::version::{compare_versions, is_release_version};
 use serde_json::{Value, json};
 
@@ -89,6 +91,14 @@ pub fn run(request: &Request) -> ExitCode {
         Ok(updater) => updater,
         Err(error) => return fail(error.message()),
     };
+    let loading = Loading::on_stderr();
+    let updater = match &loading {
+        Some(loading) => {
+            let shown = Arc::clone(loading);
+            updater.reporting(move |progress| shown.show(progress))
+        }
+        None => updater,
+    };
     let outcome = match request {
         Request::Rollback => updater.rollback(),
         Request::Check | Request::Install(_) => {
@@ -109,10 +119,101 @@ pub fn run(request: &Request) -> ExitCode {
             })
         }
     };
+    if let Some(loading) = &loading {
+        loading.clear();
+    }
     match outcome {
         Ok(outcome) => report(request, &outcome),
         Err(error) => fail(error.message()),
     }
+}
+
+/// The run's progress on one line of standard error, redrawn in place
+/// while a terminal shows it: the step, and while the archive downloads, a
+/// bar and the megabytes received. Bake's wordmark colours draw it, the
+/// burnt orange label and the golden bar, unless `NO_COLOR` is set. A
+/// redirected standard error, or `TERM=dumb`, shows nothing, so scripts
+/// read only the outcome.
+struct Loading {
+    colour: bool,
+    /// The line last drawn, so an unchanged one is not drawn again.
+    last: Mutex<String>,
+}
+
+impl Loading {
+    fn on_stderr() -> Option<Arc<Self>> {
+        let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let dumb = env("TERM").as_deref() == Some("dumb");
+        (std::io::stderr().is_terminal() && !dumb).then(|| {
+            Arc::new(Self {
+                colour: env("NO_COLOR").is_none(),
+                last: Mutex::new(String::new()),
+            })
+        })
+    }
+
+    fn show(&self, progress: &Progress) {
+        let line = loading_line(progress, self.colour);
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != line {
+            let _ = write_stderr(&format!("\r\x1b[2K{line}"));
+            *last = line;
+        }
+    }
+
+    /// Removes the line, before the outcome is printed.
+    fn clear(&self) {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if !last.is_empty() {
+            let _ = write_stderr("\r\x1b[2K");
+            last.clear();
+        }
+    }
+}
+
+fn write_stderr(text: &str) -> std::io::Result<()> {
+    let mut err = std::io::stderr().lock();
+    std::io::Write::write_all(&mut err, text.as_bytes())?;
+    std::io::Write::flush(&mut err)
+}
+
+/// Cells the download bar takes.
+const BAR: u64 = 24;
+
+/// The line `progress` draws: `  bake  <step>`, coloured when `colour`.
+fn loading_line(progress: &Progress, colour: bool) -> String {
+    let paint = |code: &str, text: &str| {
+        if colour {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    };
+    // Burnt orange and golden crust, the wordmark's ends.
+    let label = paint("1;38;2;217;105;42", "bake");
+    let step = match progress {
+        Progress::Checking => "checking the release channel…".to_owned(),
+        Progress::Downloading {
+            version,
+            received,
+            total,
+        } => {
+            let total = (*total).max(1);
+            let received = (*received).min(total);
+            let filled = usize::try_from(received * BAR / total).unwrap_or(0);
+            let empty = usize::try_from(BAR).unwrap_or(0).saturating_sub(filled);
+            let megabytes = |bytes: u64| bytes as f64 / 1_000_000.0;
+            format!(
+                "downloading {version}  {}{}  {:.1} / {:.1} MB",
+                paint("38;2;233;162;59", &"━".repeat(filled)),
+                paint("2", &"─".repeat(empty)),
+                megabytes(received),
+                megabytes(total),
+            )
+        }
+        Progress::Verifying { version } => format!("checking that {version} runs…"),
+    };
+    format!("  {label}  {step}")
 }
 
 /// The file in the Bake home that remembers the last startup check.
@@ -288,6 +389,55 @@ fn fail(message: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_loading_line_names_each_step_and_fills_its_bar() {
+        assert_eq!(
+            loading_line(&Progress::Checking, false),
+            "  bake  checking the release channel…"
+        );
+        let downloading = |received| Progress::Downloading {
+            version: "0.4.12".into(),
+            received,
+            total: 12_000_000,
+        };
+        assert_eq!(
+            loading_line(&downloading(0), false),
+            format!(
+                "  bake  downloading 0.4.12  {}  0.0 / 12.0 MB",
+                "─".repeat(24)
+            )
+        );
+        assert_eq!(
+            loading_line(&downloading(3_000_000), false),
+            format!(
+                "  bake  downloading 0.4.12  {}{}  3.0 / 12.0 MB",
+                "━".repeat(6),
+                "─".repeat(18)
+            )
+        );
+        // More than the manifest states, or a zero size, stays in bounds.
+        assert!(loading_line(&downloading(99_000_000), false).contains(&"━".repeat(24)));
+        let empty = Progress::Downloading {
+            version: "0.4.12".into(),
+            received: 0,
+            total: 0,
+        };
+        assert!(loading_line(&empty, false).contains(&"─".repeat(24)));
+        assert_eq!(
+            loading_line(
+                &Progress::Verifying {
+                    version: "0.4.12".into()
+                },
+                false
+            ),
+            "  bake  checking that 0.4.12 runs…"
+        );
+        // Coloured: the label burnt orange and bold, the bar golden.
+        let coloured = loading_line(&downloading(6_000_000), true);
+        assert!(coloured.starts_with("  \x1b[1;38;2;217;105;42mbake\x1b[0m  "));
+        assert!(coloured.contains("\x1b[38;2;233;162;59m━━━━━━━━━━━━\x1b[0m"));
+    }
 
     #[test]
     fn the_arguments_name_one_run() {

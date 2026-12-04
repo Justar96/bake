@@ -193,15 +193,6 @@ fn resuming_rejects_piped_prompts_and_replacement_limits() {
     assert_eq!(server.requests().len(), 1);
 }
 
-/// Make a FIFO at `path`.
-#[cfg(target_os = "linux")]
-fn make_fifo(path: &Path) {
-    use std::os::unix::ffi::OsStrExt;
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
-    // SAFETY: `name` is a NUL-terminated string that outlives the call.
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
-}
-
 /// Make a FIFO at `path`, and hold it open for reading and writing, so a
 /// reader's `open` returns at once and its `read` blocks until the holder
 /// writes.

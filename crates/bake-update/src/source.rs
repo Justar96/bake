@@ -93,7 +93,8 @@ impl Source {
     /// The body is refused as soon as it passes the size the manifest
     /// states, and again when the whole download is shorter than that or
     /// hashes to anything else, so a truncated, padded, or substituted
-    /// archive never reaches the unpacker.
+    /// archive never reaches the unpacker. `progress` is told the bytes
+    /// received so far after each chunk.
     ///
     /// # Errors
     ///
@@ -106,6 +107,7 @@ impl Source {
         artifact: &Artifact,
         path: &Path,
         effects: &dyn Effects,
+        progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<(), UpdateError> {
         let url = self.url(&format!("releases/{version}/{}", artifact.file))?;
         let client = self.client(DOWNLOAD_READ_TIMEOUT)?;
@@ -139,6 +141,7 @@ impl Source {
             file.write_all(&chunk).map_err(|error| {
                 UpdateError::Install(format!("could not write {}: {error}", path.display()))
             })?;
+            progress(received);
         }
         file.flush().map_err(|error| {
             UpdateError::Install(format!("could not write {}: {error}", path.display()))

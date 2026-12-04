@@ -18,7 +18,9 @@
 //! call's preview keeps more of its end, where an error says what went
 //! wrong. A tool the card knows no argument of shows its arguments as quiet
 //! `key value` pairs, and a call whose whole output was saved to a file
-//! names that file.
+//! names that file. An action card's preview has a shared height limit,
+//! including its box. A user turn with explicit skills shows its request and a
+//! loaded-skill card for each one. Expanding shows the saved path and body.
 //!
 //! [`Detail::Full`], which Ctrl+O toggles, draws every card whole instead:
 //! every line wrapped in full, a whole diff, every match and entry, a read's
@@ -64,6 +66,8 @@ pub const RESULT_LINE_ROWS: usize = 3;
 /// draws before the rest folds into a `+N lines` count at the right of its
 /// last row, as the composer counts the rows it hides on its edges.
 pub const ARGUMENT_ROWS: usize = 6;
+/// Rendered rows in an action card's preview, including its box.
+const ACTION_PREVIEW_ROWS: usize = 16;
 /// Lines of overlap a page keeps, so the reader does not lose their place.
 pub const PAGE_OVERLAP: usize = 4;
 /// Output lines a failed call's preview draws, its first [`FAILED_HEAD`]
@@ -107,6 +111,13 @@ pub enum Row {
     Notice(Notice),
     /// The user's words that started a turn.
     User(String),
+    /// A user turn beginning with expanded skill instructions in the session log.
+    SkillPrompt {
+        /// User text following the skill blocks.
+        prompt: String,
+        skills: Vec<InvokedSkill>,
+        images: usize,
+    },
     /// The model's working-out, dim and italic.
     Reasoning(String),
     /// The model's answer.
@@ -153,6 +164,14 @@ pub enum Row {
     /// A `visualize` call: the chart or table its arguments describe, drawn
     /// at each width ([`crate::visual`]).
     Visual(Visual),
+}
+
+/// A skill whose instructions were included in a user turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvokedSkill {
+    pub name: String,
+    pub location: String,
+    pub instructions: String,
 }
 
 /// What the live terminal's [`Row::Banner`] shows.
@@ -446,7 +465,9 @@ fn sample_script() -> Row {
 fn opening(previous: Option<&Row>, row: &Row, width: usize, look: Look) -> Vec<Line<'static>> {
     match (previous, row) {
         (None, _) => Vec::new(),
-        (Some(_), Row::User(_)) => vec![Line::default(), rule(width, 0, look)],
+        (Some(_), Row::User(_) | Row::SkillPrompt { .. }) => {
+            vec![Line::default(), rule(width, 0, look)]
+        }
         (Some(_), _) => vec![Line::default()],
     }
 }
@@ -696,7 +717,7 @@ pub fn edge_colour(state: CallState, tones: Tones) -> Option<Color> {
 /// stays one row, unboxed, so a run of them reads as a list; it moves one
 /// cell right as well, so every call's mark is at column 3.
 fn frame(lines: &mut Vec<Line<'static>>, width: usize, edge: Color) {
-    if width < BOX_PAD + RAIL + 2 {
+    if width < MIN_BOX_WIDTH {
         return;
     }
     if let [only] = lines.as_mut_slice() {
@@ -953,6 +974,7 @@ pub const BODY: usize = 4;
 /// cells of clearance before the right edge, as many as the text has
 /// after the left one.
 pub const BOX_PAD: usize = 4 + BODY;
+const MIN_BOX_WIDTH: usize = BOX_PAD + RAIL + 2;
 
 /// Optional source-mapping context passed to [`hang_runs_with_copy`] when
 /// collecting [`CopyLine`] metadata during selection copy.
@@ -1416,7 +1438,6 @@ fn present_row_with_copy(
     mut copy: Option<&mut Vec<CopyLine>>,
 ) -> (Vec<Line<'static>>, bool) {
     let row = &rows[index];
-    let marks = look.marks();
     let mut counted = false;
     let mut lines = Vec::new();
     let open = opening(index.checked_sub(1).map(|i| &rows[i]), row, width, look);
@@ -1480,17 +1501,33 @@ fn present_row_with_copy(
         }
         // A prompt mark opens the user's words, as they were typed; the
         // rows a long prompt wraps to hang under the text, not the mark.
-        Row::User(text) => {
-            let mark = vec![Span::styled(format!("{} ", marks.user), accent(look.tones))];
-            lines.extend(hang_with_copy(
-                text,
-                prose,
-                RAIL,
-                (mark, rail()),
-                Style::new().add_modifier(Modifier::BOLD),
-                (RAIL, RAIL),
-                copy.as_deref_mut(),
-            ));
+        Row::User(text) => lines.extend(user_lines(text, prose, look, copy.as_deref_mut())),
+        Row::SkillPrompt {
+            prompt,
+            skills,
+            images,
+        } => {
+            let text = match images {
+                0 => std::borrow::Cow::Borrowed(prompt.as_str()),
+                1 => format!("{prompt} (+1 image)").into(),
+                n => format!("{prompt} (+{n} images)").into(),
+            };
+            if !text.is_empty() {
+                lines.extend(user_lines(&text, prose, look, copy.as_deref_mut()));
+            }
+            counted = detail == Detail::Preview && !skills.is_empty();
+            for (index, skill) in skills.iter().enumerate() {
+                let block = skill_card(
+                    skill,
+                    width,
+                    inner,
+                    look,
+                    detail,
+                    hinted && index + 1 == skills.len(),
+                );
+                push_visual_copy(&mut copy, &block);
+                lines.extend(block);
+            }
         }
         Row::Reasoning(text) => lines.extend(hang_with_copy(
             text,
@@ -1542,7 +1579,7 @@ fn present_row_with_copy(
             output,
             full_output_path,
         } => {
-            let mut block = present_call(
+            let block = present_call(
                 Call {
                     tool,
                     argument,
@@ -1557,19 +1594,30 @@ fn present_row_with_copy(
                 look,
                 detail,
             );
-            counted = hint_count(&mut block, inner, look, hinted);
-            if let Some(edge) = edge_colour(*state, look.tones) {
-                frame(&mut block, width, edge);
-            }
+            let fold = match (detail, *state, kind(tool), full_output_path) {
+                (Detail::Full, ..) => ActionFold::None,
+                (
+                    Detail::Preview,
+                    CallState::Done,
+                    Kind::Edit | Kind::Write | Kind::Grep | Kind::List | Kind::WebSearch,
+                    None,
+                ) => ActionFold::End,
+                _ => ActionFold::Middle,
+            };
+            let (block, has_count) = finish_action(block, width, inner, look, *state, fold, hinted);
+            counted = has_count;
             push_visual_copy(&mut copy, &block);
             lines.extend(block);
         }
         Row::Codemode(script) => {
-            let mut block = codemode::present(script, inner, look, detail);
-            counted = hint_count(&mut block, inner, look, hinted);
-            if let Some(edge) = edge_colour(script.state, look.tones) {
-                frame(&mut block, width, edge);
-            }
+            let block = codemode::present(script, inner, look, detail);
+            let fold = match detail {
+                Detail::Full => ActionFold::None,
+                Detail::Preview => ActionFold::Middle,
+            };
+            let (block, has_count) =
+                finish_action(block, width, inner, look, script.state, fold, hinted);
+            counted = has_count;
             push_visual_copy(&mut copy, &block);
             lines.extend(block);
         }
@@ -1586,11 +1634,163 @@ fn present_row_with_copy(
     (lines, counted)
 }
 
+fn user_lines(
+    text: &str,
+    width: usize,
+    look: Look,
+    copy: Option<&mut Vec<CopyLine>>,
+) -> Vec<Line<'static>> {
+    let mark = Span::styled(format!("{} ", look.marks().user), accent(look.tones));
+    hang_with_copy(
+        text,
+        width,
+        RAIL,
+        (vec![mark], vec![pad(RAIL)]),
+        Style::new().add_modifier(Modifier::BOLD),
+        (RAIL, RAIL),
+        copy,
+    )
+}
+
+fn skill_card(
+    skill: &InvokedSkill,
+    width: usize,
+    inner: usize,
+    look: Look,
+    detail: Detail,
+    hinted: bool,
+) -> Vec<Line<'static>> {
+    let (mark, mark_style) = mark_of(CallState::Done, look);
+    let edge = edge_colour(CallState::Done, look.tones).filter(|_| width >= MIN_BOX_WIDTH);
+    let title = format!("Loaded skill ${}", skill.name);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let body = std::iter::once((skill.location.as_str(), dim()))
+        .chain(skill.instructions.lines().map(|line| (line, Style::new())));
+    let content =
+        std::iter::once((title.as_str(), bold)).chain(body.take_while(|_| detail == Detail::Full));
+    let limit = match detail {
+        Detail::Preview => ARGUMENT_ROWS,
+        Detail::Full => EXPANDED_ROWS - usize::from(edge.is_some()),
+    };
+    let room = inner.saturating_sub(BODY).max(1);
+    let mut block = Vec::new();
+    'card: for (index, (line, style)) in content.enumerate() {
+        let text = clean_line(line);
+        for row in editor::layout(&text, 0, room + 1).rows {
+            let mut spans = if block.is_empty() {
+                vec![pad(RAIL), Span::styled(mark, mark_style), pad(1)]
+            } else if index == 0 {
+                vec![pad(BODY)]
+            } else {
+                vec![pad(RAIL), Span::styled(format!("{} ", gutter(look)), dim())]
+            };
+            spans.push(Span::styled(
+                text[row.start..row.end].trim_end().to_owned(),
+                style,
+            ));
+            block.push(clip_line(Line::from(spans), inner));
+            if block.len() > limit {
+                clip_rows(&mut block, limit);
+                break 'card;
+            }
+        }
+    }
+    if detail == Detail::Preview
+        && let Some(last) = block.last_mut()
+    {
+        add_expand_hint(last, inner, hinted);
+    }
+    if let Some(edge) = edge {
+        frame(&mut block, width, edge);
+    }
+    block
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionFold {
+    None,
+    /// Keeps the tail with the latest output, errors or saved paths.
+    Middle,
+    /// Keeps the opening of a structured result, including file headers.
+    End,
+}
+
+/// Reserve a row for the bottom edge of a box and fold a tall preview.
+fn finish_action(
+    mut block: Vec<Line<'static>>,
+    width: usize,
+    inner: usize,
+    look: Look,
+    state: CallState,
+    fold: ActionFold,
+    hinted: bool,
+) -> (Vec<Line<'static>>, bool) {
+    let edge = edge_colour(state, look.tones).filter(|_| width >= MIN_BOX_WIDTH);
+    let limit = ACTION_PREVIEW_ROWS - usize::from(edge.is_some());
+    let counted = if fold != ActionFold::None && block.len() > limit {
+        let head_rows = if fold == ActionFold::End {
+            limit - 1
+        } else {
+            ARGUMENT_ROWS
+        };
+        let tail_rows = limit - head_rows - 1;
+        let tail_start = block.len() - tail_rows;
+        // When the split leaves only a wrapped fragment before an existing
+        // count, let the fold take its place and show more of the opening.
+        let displaced = block[tail_start..]
+            .iter()
+            .take(RESULT_LINE_ROWS)
+            .take_while(|line| line.width() > BODY)
+            .position(|line| count_row(line, look))
+            .filter(|&offset| offset > 0)
+            .map_or(0, |offset| offset + 1);
+        let tail = block.split_off(tail_start + displaced);
+        block.truncate(head_rows + displaced);
+        let touches_fold = |line: &Line| line.width() <= BODY || count_row(line, look);
+        while block.len() > 1 && block.last().is_some_and(touches_fold) {
+            block.pop();
+        }
+        // Some rows already summarize hidden output, so a second count
+        // here would only count the preview's own rows.
+        let quiet = if state == CallState::Failed {
+            red(look)
+        } else {
+            dim()
+        };
+        let mut fold = Line::from(vec![
+            pad(RAIL),
+            Span::styled(format!("{} ", gutter(look)), quiet),
+            Span::styled(
+                format!("{} {}", look.marks().more, copy::MORE_ROW_NOUNS.1),
+                dim(),
+            ),
+        ]);
+        add_expand_hint(&mut fold, inner, hinted);
+        block.push(clip_line(fold, inner));
+        block.extend(tail.into_iter().skip_while(touches_fold));
+        true
+    } else {
+        hint_count(&mut block, inner, look, hinted)
+    };
+    if let Some(edge) = edge {
+        frame(&mut block, width, edge);
+    }
+    (block, counted)
+}
+
 /// Whether a card's rows hold a count, such as `⋯ 12 more lines` or `+40
 /// above`; with `hinted`, puts a dim [`copy::EXPAND_HINT`] after the last
 /// one when it fits on that count's row; otherwise the card is left as it
 /// was, so the hint never adds a row.
 fn hint_count(block: &mut [Line<'static>], width: usize, look: Look, hinted: bool) -> bool {
+    let Some(row) = block.iter_mut().rev().find(|row| count_row(row, look)) else {
+        return false;
+    };
+    add_expand_hint(row, width, hinted);
+    true
+}
+
+fn count_row(row: &Line<'_>, look: Look) -> bool {
     let more = look.marks().more;
     let number = |text: &str| text.starts_with(|c: char| c.is_ascii_digit());
     let counts = |text: &str| {
@@ -1601,20 +1801,18 @@ fn hint_count(block: &mut [Line<'static>], width: usize, look: Look, hinted: boo
                 .strip_prefix('+')
                 .is_some_and(|rest| number(rest) && rest.ends_with(copy::ABOVE))
     };
-    let Some(row) = block.iter_mut().rev().find(|row| {
-        row.spans
-            .last()
-            .is_some_and(|span| span.style == dim() && counts(&span.content))
-    }) else {
-        return false;
-    };
+    row.spans
+        .last()
+        .is_some_and(|span| span.style == dim() && counts(&span.content))
+}
+
+fn add_expand_hint(row: &mut Line<'static>, width: usize, hinted: bool) {
     // A count wrapped onto two rows never has room on its first: the word
     // it wrapped is narrower than the hint.
     let hint = Span::styled(format!("{}{}", copy::STATUS_SEP, copy::EXPAND_HINT), dim());
     if hinted && row.width() + hint.width() <= width {
         row.spans.push(hint);
     }
-    true
 }
 
 /// The banner's lines: a blank row, the wordmark, its version, and the tagline when it
@@ -1684,20 +1882,27 @@ fn present_banner(banner: &Banner, width: usize, look: Look) -> Vec<Line<'static
     lines
 }
 
-/// The gradient [`wordmark`] runs along: amber, orange, then rose, an
-/// oven's glow.
+/// The gradient [`wordmark`] runs along, a bun from the oven: its golden
+/// crust, baked orange, then the burnt edge.
 const WORDMARK_GLOW: [(u8, u8, u8); 3] =
-    [(0xf5, 0x9e, 0x0b), (0xf9, 0x73, 0x16), (0xf4, 0x3f, 0x5e)];
+    [(0xe9, 0xa2, 0x3b), (0xd9, 0x69, 0x2a), (0xa8, 0x43, 0x1c)];
+
+/// The wordmark's one colour where it cannot run along
+/// [`WORDMARK_GLOW`]: baked orange, or yellow, which sixteen-colour
+/// palettes draw as a warm brown or orange.
+fn crust(tones: Tones) -> Style {
+    colour(tones, WORDMARK_GLOW[1], Color::Yellow)
+}
 
 /// "Bake", bold: each letter a step along [`WORDMARK_GLOW`] on a truecolor
-/// terminal, the accent on sixteen colours or with the classic frame, and
+/// terminal, [`crust`] on sixteen colours or with the classic frame, and
 /// only bold under `NO_COLOR`.
 fn wordmark(look: Look) -> Vec<Span<'static>> {
     let bold = Modifier::BOLD;
     if look.tones != Tones::TrueColor || look.classic {
         return vec![Span::styled(
             copy::TITLE,
-            accent(look.tones).add_modifier(bold),
+            crust(look.tones).add_modifier(bold),
         )];
     }
     let letters: Vec<&str> = copy::TITLE.graphemes(true).collect();
@@ -3055,7 +3260,7 @@ impl Transcript {
             return None;
         };
         let (width, look) = (self.width, self.look);
-        let boxed = boxes(look) && width >= BOX_PAD + RAIL + 2;
+        let boxed = boxes(look) && width >= MIN_BOX_WIDTH;
         let inner = if boxes(look) {
             width.saturating_sub(BOX_PAD).max(1)
         } else {
@@ -3474,7 +3679,7 @@ impl Transcript {
     pub fn previous_prompt(&mut self) {
         let top = self.top();
         let target = (0..self.rows.len()).rev().find(|&index| {
-            matches!(self.rows[index], Row::User(_))
+            matches!(self.rows[index], Row::User(_) | Row::SkillPrompt { .. })
                 && (index, self.prompt_line(index)) < (top.row, top.line)
         });
         match target {
@@ -3493,7 +3698,7 @@ impl Transcript {
     pub fn next_prompt(&mut self) {
         let top = self.top();
         let target = (0..self.rows.len()).find(|&index| {
-            matches!(self.rows[index], Row::User(_))
+            matches!(self.rows[index], Row::User(_) | Row::SkillPrompt { .. })
                 && (index, self.prompt_line(index)) > (top.row, top.line)
         });
         match target {
@@ -3825,6 +4030,67 @@ mod tests {
     }
 
     #[test]
+    fn invoked_skill_cards_keep_the_request_visible_and_expand_in_place() {
+        let mut rows = vec![Row::SkillPrompt {
+            prompt: "Please $review".into(),
+            skills: vec![InvokedSkill {
+                name: "review".into(),
+                location: "/skills/review/SKILL.md".into(),
+                instructions: "First step.\nSecond step.".into(),
+            }],
+            images: 1,
+        }];
+        let (preview, expandable) = present_row(&rows, 0, 80, PLAIN, Detail::Preview, true);
+        assert!(expandable);
+        assert_eq!(
+            text(&preview),
+            [
+                "> Please $review (+1 image)",
+                "  ✓ Loaded skill $review · Ctrl+O"
+            ]
+        );
+        assert_eq!(
+            text(&present_detail(&rows, 0, 80, PLAIN, Detail::Full)),
+            [
+                "> Please $review (+1 image)",
+                "  ✓ Loaded skill $review",
+                "  │ /skills/review/SKILL.md",
+                "  │ First step.",
+                "  │ Second step."
+            ]
+        );
+        if let Row::SkillPrompt { prompt, images, .. } = &mut rows[0] {
+            prompt.clear();
+            *images = 0;
+        }
+        assert_eq!(
+            text(&present(&rows, 0, 80, PLAIN)),
+            ["  ✓ Loaded skill $review"]
+        );
+    }
+
+    #[test]
+    fn a_skill_with_a_long_unbroken_instruction_stays_within_the_expanded_card() {
+        let rows = [Row::SkillPrompt {
+            prompt: String::new(),
+            skills: vec![InvokedSkill {
+                name: "wide".into(),
+                location: "/skills/wide.md".into(),
+                instructions: "界".repeat(20_000),
+            }],
+            images: 0,
+        }];
+        let look = Look {
+            tones: Tones::TrueColor,
+            ..PLAIN
+        };
+        let expanded = present_detail(&rows, 0, 32, look, Detail::Full);
+        assert_eq!(expanded.len(), EXPANDED_ROWS);
+        assert!(expanded[expanded.len() - 2].to_string().contains('…'));
+        assert!(expanded.iter().all(|row| row.width() <= 32));
+    }
+
+    #[test]
     fn prose_and_arguments_wrap_under_their_own_columns() {
         // Prose keeps the rail's two cells clear on the right as on the left.
         let rows = vec![Row::Answer("alpha beta gamma delta epsilon".into())];
@@ -4002,26 +4268,12 @@ mod tests {
             [
                 "",
                 "  ✓ codemode  13 calls · 1 failed · took 0.4s",
-                // Code wraps under itself; eleven rows read whole, since a
-                // count would stand for one.
                 r#"  │  1  const files = (await tools.find({ pattern: "src/**/*.ts""#,
                 r#"  │     })).split("\n");"#,
                 "  │  2  const found = [];",
                 "  │  3  for (const path of files) {",
                 "  │  4    try {",
-                r#"  │  5      if ((await tools.read({ path })).includes("TODO")) found.push(path);"#,
-                "  │  6    } catch (error) {",
-                "  │  7      console.log(`skipped ${path}: ${error.message}`);",
-                "  │  8    }",
-                "  │  9  }",
-                "  │ 10  return found;",
-                "  │",
-                "  │ ⋯ 5 earlier calls",
-                r#"  │ ✓ read  {"path":"src/m4.ts"}  3ms"#,
-                r#"  │ ✗ read  {"path":"src/m5.ts"}  4ms"#,
-                "  │   Permission denied",
-                r#"  │ ✓ read  {"path":"src/m6.ts"}  2ms"#,
-                r#"  │ ✓ read  {"path":"src/m7.ts"}  3ms"#,
+                "  │ ⋯ more rows",
                 r#"  │ ✓ read  {"path":"src/m8.ts"}  4ms"#,
                 r#"  │ ✓ read  {"path":"src/m9.ts"}  2ms"#,
                 r#"  │ ✓ read  {"path":"src/m10.ts"}  3ms"#,
@@ -4042,7 +4294,7 @@ mod tests {
             ascii.iter().all(|l| l.is_ascii() || l.contains('·')),
             "{ascii:#?}"
         );
-        assert!(ascii.iter().any(|l| l == "  | ... 5 earlier calls"));
+        assert!(ascii.iter().any(|l| l == "  | ... more rows"));
     }
 
     #[test]
@@ -4341,7 +4593,7 @@ mod tests {
         // The script's source.
         assert_eq!(fg_of(&all, "await"), violet);
         assert_eq!(fg_of(&all, "find"), sky);
-        assert_eq!(fg_of(&all, r#""TODO""#), lime);
+        assert_eq!(fg_of(&all, r#""src/**/*.ts""#), lime);
         // A shell call's command: the program, its flags, its strings.
         assert_eq!(fg_of(&all, "rg"), sky);
         assert_eq!(fg_of(&all, "'*.ts'"), lime);
@@ -4654,13 +4906,13 @@ mod tests {
         assert_eq!(
             letters,
             [
-                rgb(0xf5, 0x9e, 0x0b),
-                rgb(0xf7, 0x82, 0x12),
-                rgb(0xf8, 0x62, 0x2e),
-                rgb(0xf4, 0x3f, 0x5e),
+                rgb(0xe9, 0xa2, 0x3b),
+                rgb(0xdf, 0x7c, 0x30),
+                rgb(0xc9, 0x5d, 0x26),
+                rgb(0xa8, 0x43, 0x1c),
             ]
         );
-        // Sixteen colours and the classic frame take the accent; `NO_COLOR`
+        // Sixteen colours and the classic frame take the crust; `NO_COLOR`
         // only bold. The text is the same in every case.
         let ansi = Look {
             tones: Tones::Ansi,
@@ -4671,10 +4923,10 @@ mod tests {
             ..truecolor
         };
         for (look, style) in [
-            (ansi, accent(Tones::Ansi).add_modifier(Modifier::BOLD)),
+            (ansi, crust(Tones::Ansi).add_modifier(Modifier::BOLD)),
             (
                 classic,
-                accent(Tones::TrueColor).add_modifier(Modifier::BOLD),
+                crust(Tones::TrueColor).add_modifier(Modifier::BOLD),
             ),
             (PLAIN, Style::new().add_modifier(Modifier::BOLD)),
         ] {
@@ -4969,10 +5221,10 @@ mod tests {
         };
         let lines = text(&present(&[call("Edit", output.clone())], 0, 80, PLAIN));
         assert_eq!(lines[0], "  ✓ Edit: notes.txt  +30");
-        assert_eq!(lines.len(), 1 + DIFF_ROWS + 1, "{lines:#?}");
-        assert_eq!(lines.last().unwrap(), "  │    ⋯ 14 more lines");
+        assert_eq!(lines.len(), 16, "{lines:#?}");
+        assert_eq!(lines.last().unwrap(), "  │ ⋯ more rows");
         assert_eq!(lines[1], "  │  1 + line 0");
-        assert_eq!(lines[DIFF_ROWS], "  │ 16 + line 15");
+        assert_eq!(lines[14], "  │ 14 + line 13");
         // A written file is new, so it folds sooner, and at any width it
         // reads as one column: there is no old side to set beside it.
         let written: Vec<String> = output[1..].to_vec();
@@ -5265,6 +5517,82 @@ mod tests {
 
     fn drawn(rows: &[Row], width: usize, detail: Detail) -> Vec<String> {
         text(&present_detail(rows, 0, width, PLAIN, detail))
+    }
+
+    #[test]
+    fn a_wrapped_bash_preview_folds_once_before_its_tail() {
+        let command = (1..=12)
+            .map(|index| format!("# part {index:02} of a long multiline shell command"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let details = "wrapped terminal output segment ".repeat(10);
+        let output = (1..=30)
+            .map(|index| format!("output-{index:02} {details}end-{index:02}"))
+            .collect();
+        let mut transcript = Transcript::new(card("Bash", &command, CallState::Done, output));
+        transcript.offer_expand_hint();
+        for width in [47, 95] {
+            transcript.resize(
+                width,
+                32,
+                Look {
+                    tones: Tones::TrueColor,
+                    ..PLAIN
+                },
+            );
+            let lines = text(&transcript.visible());
+            assert_eq!(lines.len(), 16, "{lines:#?}");
+            assert!(
+                lines[..8].iter().any(|line| line.contains("output-01")),
+                "{lines:#?}"
+            );
+            assert!(lines[8].contains("⋯ more rows · Ctrl+O"), "{lines:#?}");
+            assert!(lines[9].contains("output-29"), "{lines:#?}");
+            assert!(lines[12].contains("output-30"), "{lines:#?}");
+            assert_eq!(lines.iter().filter(|line| line.contains('⋯')).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_tall_failed_bash_preview_keeps_its_error_and_saved_output() {
+        let output = (0..40)
+            .map(|index| format!("diagnostic {index}: {}", "some details ".repeat(12)))
+            .chain(["error: failed to build".to_owned()])
+            .collect();
+        let mut rows = card("Bash", "make", CallState::Failed, output);
+        if let Row::Call {
+            full_output_path, ..
+        } = &mut rows[0]
+        {
+            *full_output_path = Some("/tmp/build.log".into());
+        }
+        let mut transcript = Transcript::new(rows);
+        transcript.offer_expand_hint();
+        transcript.resize(
+            48,
+            120,
+            Look {
+                tones: Tones::TrueColor,
+                ..PLAIN
+            },
+        );
+        let preview = text(&transcript.visible());
+        assert_eq!(preview.len(), 16, "{preview:#?}");
+        assert!(preview[0].starts_with("╭─ ✗ Bash: make"));
+        assert!(
+            preview
+                .iter()
+                .any(|row| row.contains("⋯ more rows · Ctrl+O"))
+        );
+        assert!(preview[13].contains("error: failed to build"));
+        assert!(preview[14].contains("Full output: /tmp/build.log"));
+        assert!(preview[15].starts_with('╰') && preview[15].ends_with('╯'));
+
+        transcript.toggle_detail();
+        let expanded = text(&transcript.lines(0));
+        assert!(expanded.len() > preview.len());
+        assert!(expanded.iter().any(|row| row.contains("diagnostic 20")));
+        assert!(!expanded.iter().any(|row| row.contains("⋯ more rows")));
     }
 
     #[test]
@@ -5721,7 +6049,11 @@ mod tests {
                 let look = Look { tones, classic, lit: true, mermaid: Mermaid::Streaming };
                 for detail in [Detail::Preview, Detail::Full] {
                     let lines = present_detail(&rows, 0, width, look, detail);
-                    prop_assert!(lines.len() <= 4 + EXPANDED_ROWS + 4, "{}", lines.len());
+                    let limit = match detail {
+                        Detail::Preview => ACTION_PREVIEW_ROWS,
+                        Detail::Full => 4 + EXPANDED_ROWS + 4,
+                    };
+                    prop_assert!(lines.len() <= limit, "{detail:?}: {} > {limit}", lines.len());
                     for line in &lines {
                         prop_assert!(line.width() <= width, "{width}: {line:?}");
                         prop_assert!(!line.to_string().contains(char::is_control), "{line:?}");

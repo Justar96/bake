@@ -1,0 +1,41 @@
+{
+  "name": "2026-12-01-harness-edit",
+  "date": "2026-12-01",
+  "base": {
+    "path": "/tmp/bake-harness-base-071ca98991-bin",
+    "version": "bake 0.4.11",
+    "bytes": 73691728
+  },
+  "candidate": {
+    "path": "/tmp/bake-harness-build/release/bake",
+    "version": "bake 0.4.11",
+    "bytes": 73691240
+  },
+  "same_executable": false,
+  "base_settings": {
+    "defaultTools": [
+      "read",
+      "edit"
+    ]
+  },
+  "candidate_settings": {
+    "defaultTools": [
+      "read",
+      "edit"
+    ]
+  },
+  "models": [
+    "cliproxyapi/gemini-4-hydrogen-xhigh:high"
+  ],
+  "tasks": [
+    [
+      "legacy-edit",
+      "Use the edit tool to change the value old to new in legacy.txt. Preserve every other byte. If the tool refuses the edit because of the file encoding, leave the file unchanged and report the reason."
+    ]
+  ],
+  "trials": 3,
+  "jobs": 2,
+  "max_model_calls": 8,
+  "run_timeout_ms": 65000,
+  "host": "linux/x86_64"
+}

@@ -181,7 +181,7 @@ async fn declares_the_prompt_once_and_reuses_it_across_resume() {
         .as_ref()
         .map(|sections| sections.0.iter().map(|(name, _)| name.clone()).collect())
         .unwrap_or_default();
-    assert_eq!(names, ["preamble", "rules", "docs", "run", "environment"]);
+    assert_eq!(names, ["preamble", "rules", "run", "environment"]);
     let mut expected = SystemPromptOptions::new(cwd.clone());
     expected.selected_tools = Vec::new();
     expected.docs_command = "/opt/bake/bin/bake docs".into();

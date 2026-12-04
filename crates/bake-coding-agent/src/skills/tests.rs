@@ -653,6 +653,41 @@ fn skill_commands_expand_to_the_skill_body() {
     );
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+    #[test]
+    fn skill_mentions_respect_token_boundaries_and_leave_the_draft_intact(
+        tokens in proptest::collection::vec(
+            proptest::sample::select(vec!["$review", "$review!", "x$review", "$$review", "$Review", "$", "plain"]),
+            1..16,
+        ),
+        whitespace in proptest::sample::select(vec![" ", "\t", "\r\n", "\u{2003}"]),
+        quoted_file in proptest::bool::ANY,
+    ) {
+        let temp = TempDir::new("skills-mention-tokens");
+        let dir = temp.join("review");
+        write(&dir.join("SKILL.md"), "---\nname: review\ndescription: Review code\n---\nUse the checklist.");
+        let skills = load_skills_from_dir(&dir, "test").skills;
+        assert_eq!(skills.len(), 1);
+        let content = tokens.join(whitespace);
+        let draft = if quoted_file {
+            format!("See @\"notes{whitespace}{content}{whitespace}today\"")
+        } else {
+            format!("{whitespace}{content}{whitespace}")
+        };
+        let expanded = expand_skill_mentions(&draft, &skills);
+        if !quoted_file && tokens.contains(&"$review") {
+            let text = expanded.expect("expand the exact mention");
+            let suffix = format!("</skill>\n\n{draft}");
+            proptest::prop_assert_eq!(text.matches("<skill name=\"review\"").count(), 1);
+            proptest::prop_assert!(text.ends_with(&suffix));
+        } else {
+            proptest::prop_assert_eq!(expanded, None);
+        }
+    }
+}
+
 // Pi test/system-prompt.test.ts: describe("skills") and the hidden-tool
 // skill case. Bake's prompt is its own, so the `skills` section, and
 // whether there is one, is checked against the prompts recorded from Pi.

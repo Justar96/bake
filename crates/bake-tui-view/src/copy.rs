@@ -18,7 +18,7 @@ pub const BANNER_LABELS: [&str; 4] = ["directory", "session", "access", "tip"];
 pub const TIPS: &[&str] = &[
     "Wheel or PgUp scrolls back \u{b7} Ctrl+\u{2191} jumps between prompts",
     "Shift+Tab cycles the thinking level",
-    "Type @ to mention a file, or / for every command",
+    "Type $ for skills, @ for files, or / for commands",
     "Alt+Enter or Ctrl+J starts a new line",
     "Ctrl+V pastes an image from the clipboard",
     "While Bake works, Enter steers it and Esc interrupts",
@@ -32,6 +32,8 @@ pub const TIPS: &[&str] = &[
 /// The idle placeholder's parts. The preview has no commands or file
 /// mentions to name, so it names its editing keys instead.
 pub const PLACEHOLDER: &[&str] = &["Type a draft", "Alt+Enter newline", "Ctrl+- undo"];
+pub const PLACEHOLDER_SKILLS: &[&str] =
+    &["Type a draft", "$ mentions a skill", "Alt+Enter newline"];
 /// While a turn runs, Enter steers instead of sending.
 pub const PLACEHOLDER_RUNNING: &[&str] = &["Enter steers the next step · Alt+↑ sends now"];
 pub const PLACEHOLDER_APPROVAL: &[&str] = &["Approval pending"];
@@ -297,6 +299,7 @@ pub const LINES_BELOW_NOUNS: (&str, &str) = ("line below", LINES_BELOW);
 /// it leaves out, and its empty state.
 pub const TAB_COMPLETES: &str = "Tab completes";
 pub const MORE_MATCHES: &str = "more, keep typing to narrow";
+pub const NO_SKILLS: &str = "No matching skills";
 pub const NO_COMPLETIONS: &str = "No matching commands";
 /// The file menu's words: each row's kind when the rows mix them, and its
 /// states while discovery looks, finds nothing, or fails.

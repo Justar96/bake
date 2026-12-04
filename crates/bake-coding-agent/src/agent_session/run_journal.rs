@@ -657,7 +657,7 @@ impl AgentSession {
         let (outcome, _) = self
             .execute_prompt(
                 prompt_execution::Input::Prompt {
-                    text: text.to_owned(),
+                    prompt: UserPrompt::new(text.to_owned()),
                     images,
                 },
                 control,

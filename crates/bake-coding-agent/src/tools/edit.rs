@@ -1,7 +1,7 @@
 //! The `edit` tool, ported from Pi `src/core/tools/edit.ts` (v1.1.0; see
 //! the crate's `NOTICE`).
 //!
-//! The file is read as UTF-8 with replacement characters, its BOM set
+//! The file is validated as UTF-8 before any mutation, its BOM set
 //! aside and its line endings normalized to `\n`; every edit is matched
 //! against that original as [`apply_edits_to_normalized_content`] does, and
 //! the result is written back with the BOM and the file's first line ending.
@@ -16,10 +16,14 @@
 //!
 //! # Deviations from Pi
 //!
+//! - Invalid UTF-8 is refused so a targeted edit preserves unrelated bytes.
 //! - A file larger than [`MAX_EDIT_FILE_BYTES`] is refused before it is
 //!   read; Pi reads files of any size.
 //! - Pi's pluggable `EditOperations` are not ported; [`execute_guarded`]
 //!   is Bake's seam for the sandbox's containment check.
+//! - The session's record of the file's version is refreshed after an edit
+//!   only when the file was as the session last saw it
+//!   ([`crate::tools::file_versions`]).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -38,6 +42,7 @@ use crate::tools::edit_diff::{
     generate_unified_patch, normalize_to_lf, restore_line_endings,
 };
 use crate::tools::file_mutation_queue::with_file_mutation_queue;
+use crate::tools::file_versions::{self, FileVersions};
 use crate::tools::node_error;
 use crate::tools::path_utils::resolve_to_cwd;
 
@@ -132,15 +137,17 @@ pub fn prepare_edit_arguments(input: Value) -> Value {
 /// end before it treats the file as settled or ends the runtime: dropping
 /// the future does not stop the edit, and nothing waits for it.
 pub fn create_edit_tool_definition(cwd: &Path) -> ToolDefinition {
-    owned_edit_tool_definition(cwd, None)
+    owned_edit_tool_definition(cwd, None, FileVersions::new())
 }
 
 /// [`create_edit_tool_definition`] whose blocking work `owner` owns: its
 /// close waits for a call's edit, even one whose run was dropped, and a
-/// call made once it is closing is refused.
+/// call made once it is closing is refused. `files` is the session's
+/// record of what it last saw of each file.
 pub(crate) fn owned_edit_tool_definition(
     cwd: &Path,
     owner: Option<crate::owned_work::WorkGate>,
+    files: FileVersions,
 ) -> ToolDefinition {
     let cwd = cwd.to_path_buf();
     let mut tool = AgentTool::new(
@@ -155,6 +162,7 @@ pub(crate) fn owned_edit_tool_definition(
                 signal,
                 None,
                 owner.clone(),
+                files.clone(),
             ))
         },
     );
@@ -214,16 +222,18 @@ pub async fn execute_guarded(
     signal: Option<AbortSignal>,
     guard: Option<MutationGuard>,
 ) -> Result<AgentToolResult, String> {
-    execute_owned(cwd, args, signal, guard, None).await
+    execute_owned(cwd, args, signal, guard, None, FileVersions::new()).await
 }
 
-/// [`execute_guarded`] with the blocking work under `owner`.
+/// [`execute_guarded`] with the blocking work under `owner`, recorded in
+/// `files`.
 pub(crate) async fn execute_owned(
     cwd: PathBuf,
     args: Value,
     signal: Option<AbortSignal>,
     guard: Option<MutationGuard>,
     owner: Option<crate::owned_work::WorkGate>,
+    files: FileVersions,
 ) -> Result<AgentToolResult, String> {
     let edits = edits_of(&args)?;
     let path = string_arg(&args, "path");
@@ -237,7 +247,14 @@ pub(crate) async fn execute_owned(
             }
         };
         let outcome = with_file_mutation_queue(&absolute, || {
-            Ok(edit_file(&absolute, &path, &edits, &check, guard.as_ref()))
+            Ok(edit_file(
+                &absolute,
+                &path,
+                &edits,
+                &check,
+                guard.as_ref(),
+                &files,
+            ))
         })
         .map_err(|error| node_error::message(&error, "realpath", Some(&absolute)))?;
         let details = outcome?;
@@ -255,12 +272,14 @@ fn edit_file(
     edits: &[Edit],
     check: &dyn Fn() -> Result<(), String>,
     guard: Option<&MutationGuard>,
+    files: &FileVersions,
 ) -> Result<Value, String> {
     check()?;
     // The guard's target carries the read and the write, so the call edits
     // what the guard checked.
     let target = mutation_target(guard, absolute)?;
     let target = target.as_ref();
+    let seen = !files.changed(absolute, file_versions::current(absolute));
     if let Err(error) = node_error::access(absolute, true) {
         check()?;
         return Err(format!(
@@ -282,11 +301,16 @@ fn edit_file(
             MAX_EDIT_FILE_BYTES / (1024 * 1024)
         ));
     }
-    let raw = String::from_utf8_lossy(&bytes);
+    let raw = std::str::from_utf8(&bytes).map_err(|error| {
+        format!(
+            "Could not edit file: {path}. Invalid UTF-8 at byte {}. The file was left unchanged.",
+            error.valid_up_to()
+        )
+    })?;
     check()?;
     let (bom, content) = match raw.strip_prefix('\u{FEFF}') {
         Some(rest) => ("\u{FEFF}", rest),
-        None => ("", &raw[..]),
+        None => ("", raw),
     };
     let ending = detect_line_ending(content);
     let normalized = normalize_to_lf(content);
@@ -300,6 +324,9 @@ fn edit_file(
         .create()
         .and_then(|mut file| file.write_all(final_content.as_bytes()))
         .map_err(|error| target_error(target, &error, "open", absolute))?;
+    if seen {
+        files.record(absolute, file_versions::current(absolute));
+    }
     check()?;
     let diff = generate_diff_string(&applied.base_content, &applied.new_content);
     let patch = generate_unified_patch(path, &applied.base_content, &applied.new_content);

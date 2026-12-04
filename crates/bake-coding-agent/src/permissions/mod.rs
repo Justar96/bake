@@ -317,28 +317,47 @@ pub fn with_escalation_parameters(
 }
 
 /// Replaces `write` and `edit` in `definitions` with their sandboxed forms,
-/// whose blocking work has no owner; other tools are unchanged.
+/// whose blocking work has no owner and whose record of file versions is
+/// their own; other tools are unchanged.
 pub fn sandbox_file_tools(
     definitions: Vec<ToolDefinition>,
     cwd: &Path,
     permissions: &ToolPermissions,
 ) -> Vec<ToolDefinition> {
-    owned_sandbox_file_tools(definitions, cwd, permissions, None)
+    owned_sandbox_file_tools(
+        definitions,
+        cwd,
+        permissions,
+        None,
+        &crate::tools::file_versions::FileVersions::new(),
+    )
 }
 
 /// [`sandbox_file_tools`] with the sandboxed forms' blocking work under
-/// `owner`, the session's gate.
+/// `owner`, the session's gate, sharing `files` with the session's `read`
+/// ([`crate::tools::index::ToolsOptions::files`]).
 pub(crate) fn owned_sandbox_file_tools(
     definitions: Vec<ToolDefinition>,
     cwd: &Path,
     permissions: &ToolPermissions,
     owner: Option<crate::owned_work::WorkGate>,
+    files: &crate::tools::file_versions::FileVersions,
 ) -> Vec<ToolDefinition> {
     definitions
         .into_iter()
         .map(|definition| match definition.name() {
-            "write" => fs::owned_sandboxed_write_tool_definition(cwd, permissions, owner.clone()),
-            "edit" => fs::owned_sandboxed_edit_tool_definition(cwd, permissions, owner.clone()),
+            "write" => fs::owned_sandboxed_write_tool_definition(
+                cwd,
+                permissions,
+                owner.clone(),
+                files.clone(),
+            ),
+            "edit" => fs::owned_sandboxed_edit_tool_definition(
+                cwd,
+                permissions,
+                owner.clone(),
+                files.clone(),
+            ),
             _ => definition,
         })
         .collect()

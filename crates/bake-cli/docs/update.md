@@ -9,6 +9,8 @@
 | `bake update --force <version>` | Installs the published version even when it is not newer than the installed one |
 | `bake update --rollback` | Makes the release the last update replaced current again |
 
+On a terminal, `bake update` shows what it is doing on one line of standard error: checking the release channel, a bar and the megabytes received while the archive downloads, then checking that the new release runs. The line is drawn in Bake's burnt orange and golden crust colours, or plain with `NO_COLOR` set, and it is removed before the outcome prints. When standard error is redirected, or `TERM` is `dumb`, nothing is shown, so scripts read only the outcome. The installer (`install.sh`) likewise marks each step in burnt orange and shows curl's progress bar while the archive downloads, on a terminal only.
+
 `bake update` exits 0 when it installed the release or the install is already up to date, and 1 with one line on standard error when it refused. `--check` exits 10 when a newer release is published, so a script can tell a waiting update from a failed check.
 
 ## The update notice

@@ -1,5 +1,6 @@
 use bake_ai::providers::faux::{faux_assistant_blocks, faux_text, faux_tool_call};
 use bake_ai::{Message, TextContent, ToolResultMessage, UserMessage};
+use bake_tui_view::transcript::InvokedSkill;
 use serde_json::json;
 
 use super::calls::{argument, display_name, fields, outcome, target};
@@ -487,6 +488,68 @@ fn a_user_message_marks_the_prompt_admitted_and_commits_once() {
         }])]
     );
     assert_eq!(projector.finish(), []);
+}
+
+#[test]
+fn skill_prompts_commit_and_replay_the_same_row_with_images() {
+    let text = "<skill name=\"review\" location=\"/work/review/SKILL.md\">\nReferences are relative to /work/review.\n\nCheck the diff.\n</skill>\n\nLook at this.  ";
+    let message: AgentMessage = Message::User(UserMessage {
+        content: UserContent::Blocks(vec![
+            UserContentBlock::Text(TextContent::new(text)),
+            UserContentBlock::Image(bake_ai::ImageContent {
+                data: String::new(),
+                mime_type: "image/png".into(),
+            }),
+        ]),
+        timestamp: 0,
+    })
+    .into();
+    let expected = Row::SkillPrompt {
+        prompt: "Look at this.  ".into(),
+        skills: vec![InvokedSkill {
+            name: "review".into(),
+            location: "/work/review/SKILL.md".into(),
+            instructions: "Check the diff.".into(),
+        }],
+        images: 1,
+    };
+    let mut projector = Projector::default();
+    projector.begin(Some(7));
+    assert_eq!(
+        run(
+            &mut projector,
+            AgentEvent::MessageStart {
+                message: message.clone()
+            }
+        ),
+        [
+            RuntimeUpdate::Admitted(7),
+            RuntimeUpdate::Commit(vec![expected.clone()])
+        ]
+    );
+    assert!(
+        run(
+            &mut projector,
+            AgentEvent::MessageEnd {
+                message: message.clone()
+            }
+        )
+        .is_empty()
+    );
+
+    // Only user messages can create skill actions. System text is hidden
+    // as usual and custom notices keep their own rendering.
+    let system = Message::System(bake_ai::SystemMessage {
+        content: bake_ai::SystemContent::Text(text.into()),
+        sections: None,
+        tools_added: None,
+        tools_removed: None,
+        timestamp: 0,
+    });
+    assert_eq!(
+        replay(&[system.into(), message, job_notice_message(text)]),
+        [expected, Row::Info(text.into())]
+    );
 }
 
 #[test]

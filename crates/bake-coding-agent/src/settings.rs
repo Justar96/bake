@@ -47,20 +47,20 @@
 //!   token settings are the exception: they are checked when read and an
 //!   invalid one is an error carrying Pi's message, as in Pi.
 //!   `compaction.thresholdPercent` is checked the same way.
-//! - **Errors.** A file that is not a JSON object yields Pi's warning
-//!   `Invalid settings file <path>: <message>`; the parser's message is
-//!   `serde_json`'s, not V8's.
+//! - **Errors.** Session startup requires a readable settings object when
+//!   the file exists, because it can set permissions. Diagnostic callers
+//!   of [`Settings::load`] receive defaults and a warning on failure.
 
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use bake_agent::QueueMode;
 use bake_ai::ModelThinkingLevel;
 use serde_json::{Map, Value};
 
-use crate::auth_storage::read_text_file;
 use crate::compaction::CompactionSettings;
-use crate::json_store::strip_bom;
-use crate::json_store::{JsonFileStore, StoreError, remove_member, set_member};
+use crate::json_store::{JsonFileStore, StoreError, parse_object, remove_member, set_member};
 use crate::model_registry::resolver::parse_thinking_level;
 use crate::session::json::{js_number_to_string, js_truthy};
 use crate::session::paths::normalize_path;
@@ -1047,19 +1047,14 @@ impl Settings {
 
     /// Settings from `settings.json` text; `path` names it in warnings.
     pub fn parse(text: &str, path: &Path) -> Self {
-        match serde_json::from_str::<Value>(strip_bom(text)) {
-            Ok(Value::Object(object)) => Self::from_object(&object),
-            Ok(_) => Self::failed(path, "expected a JSON object"),
-            Err(error) => Self::failed(path, &error.to_string()),
-        }
+        parse_object(text)
+            .map(|object| Self::from_object(&object))
+            .unwrap_or_else(|reason| Self::failed(invalid_settings(path, reason)))
     }
 
-    fn failed(path: &Path, message: &str) -> Self {
+    fn failed(message: String) -> Self {
         Self {
-            warnings: vec![format!(
-                "Invalid settings file {}: {message}",
-                path.display()
-            )],
+            warnings: vec![message],
             ..Self::default()
         }
     }
@@ -1071,11 +1066,12 @@ impl Settings {
     }
 
     fn load_file(path: &Path) -> Self {
-        match read_text_file(path, MAX_SETTINGS_FILE_BYTES) {
-            Ok(None) => Self::default(),
-            Ok(Some(text)) => Self::parse(&text, path),
-            Err(error) => Self::failed(path, &error.to_string()),
-        }
+        Self::try_load_file(path).unwrap_or_else(Self::failed)
+    }
+
+    pub(crate) fn try_load_file(path: &Path) -> Result<Self, String> {
+        let object = read_settings_object(path).map_err(|error| invalid_settings(path, error))?;
+        Ok(Self::from_object(&object))
     }
 
     /// Pi's `getImageAutoResize`.
@@ -1263,6 +1259,43 @@ impl ModelProfile {
 /// The `settings.json` path under a Bake home.
 pub fn settings_path(home: &Path) -> PathBuf {
     home.join("settings.json")
+}
+
+fn invalid_settings(path: &Path, reason: impl std::fmt::Display) -> String {
+    format!("Invalid settings file {}: {reason}", path.display())
+}
+
+/// Reads the raw object for session settings and the saved CLIProxyAPI route.
+/// Only an absent file supplies an empty object.
+pub(crate) fn read_settings_object(path: &Path) -> io::Result<Map<String, Value>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        // An existing link with a missing target still names a configured file.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+            _ => return Err(error),
+        },
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let mut text = String::new();
+    file.take(MAX_SETTINGS_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_SETTINGS_FILE_BYTES {
+        return Err(io::Error::other(format!(
+            "file is larger than {MAX_SETTINGS_FILE_BYTES} bytes"
+        )));
+    }
+    parse_object(&text).map_err(io::Error::other)
 }
 
 /// Pi's string for a queue mode.
@@ -1721,6 +1754,45 @@ mod tests {
         assert_eq!(
             Settings::load(Path::new("/definitely/not/a/bake/home")),
             Settings::default()
+        );
+    }
+
+    #[test]
+    fn settings_file_size_limit_includes_the_bom_and_trailing_whitespace() {
+        let dir = crate::test_support::TempDir::new("settings-size");
+        let path = settings_path(dir.path());
+        let mut bytes = "\u{feff}{\"defaultModel\":\"m\"}".as_bytes().to_vec();
+        bytes.resize(MAX_SETTINGS_FILE_BYTES as usize, b' ');
+        std::fs::write(&path, &bytes).expect("write settings at limit");
+        assert_eq!(
+            Settings::load(dir.path()).default_model.as_deref(),
+            Some("m")
+        );
+
+        bytes.push(b' ');
+        std::fs::write(&path, bytes).expect("write oversized settings");
+        let error = Settings::try_load_file(&path).expect_err("over the limit");
+        assert!(error.contains(&format!("larger than {MAX_SETTINGS_FILE_BYTES} bytes")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_settings_require_a_readable_target() {
+        let dir = crate::test_support::TempDir::new("settings-link");
+        let path = settings_path(dir.path());
+        let target = dir.join("managed.json");
+        std::os::unix::fs::symlink(&target, &path).expect("link settings");
+        assert!(Settings::try_load_file(&path).is_err());
+
+        std::fs::write(
+            target,
+            r#"{"permission":{"defaultPreset":"workspace-write"}}"#,
+        )
+        .expect("write managed settings");
+        let settings = Settings::try_load_file(&path).expect("read linked settings");
+        assert_eq!(
+            settings.permission,
+            Some(serde_json::json!({"defaultPreset":"workspace-write"}))
         );
     }
 

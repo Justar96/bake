@@ -316,7 +316,9 @@ pub fn build_system_prompt_sections(
                     &options.prompt_guidelines,
                 ),
             );
-            if !options.docs_command.is_empty() {
+            if !options.docs_command.is_empty()
+                && options.selected_tools.iter().any(|tool| tool == "bash")
+            {
                 set_section(
                     &mut sections,
                     "docs",

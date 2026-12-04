@@ -100,6 +100,10 @@ pub struct ToolsOptions {
     pub jobs: Option<crate::jobs::JobRegistry>,
     /// The fetcher and search route; with them the web tools are built.
     pub web: Option<WebTools>,
+    /// What the session last saw of each file, shared by `read`, `write`,
+    /// and `edit`. Give the same record to
+    /// [`crate::permissions::sandbox_file_tools`]'s sandboxed forms.
+    pub files: crate::tools::file_versions::FileVersions,
 }
 
 /// Pi's `createBashToolDefinition(cwd, options)`: the bash tool with its
@@ -126,10 +130,19 @@ pub fn create_tool_definition(
             cwd,
             options.read.clone(),
             options.owner.clone(),
+            options.files.clone(),
         )),
         "bash" => options.bash.clone(),
-        "edit" => Some(owned_edit_tool_definition(cwd, options.owner.clone())),
-        "write" => Some(owned_write_tool_definition(cwd, options.owner.clone())),
+        "edit" => Some(owned_edit_tool_definition(
+            cwd,
+            options.owner.clone(),
+            options.files.clone(),
+        )),
+        "write" => Some(owned_write_tool_definition(
+            cwd,
+            options.owner.clone(),
+            options.files.clone(),
+        )),
         "grep" => Some(owned_grep_tool_definition(cwd, options.owner.clone())),
         "find" => Some(owned_find_tool_definition(cwd, options.owner.clone())),
         "ls" => Some(owned_ls_tool_definition(cwd, options.owner.clone())),

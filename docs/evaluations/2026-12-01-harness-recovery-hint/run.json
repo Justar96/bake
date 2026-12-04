@@ -1,0 +1,46 @@
+{
+  "name": "2026-12-01-harness-recovery-hint",
+  "date": "2026-12-01",
+  "base": {
+    "path": "/tmp/bake-harness-build/release/bake",
+    "version": "bake 0.4.11",
+    "bytes": 73691240
+  },
+  "candidate": {
+    "path": "/tmp/bake-harness-build/release/bake",
+    "version": "bake 0.4.11",
+    "bytes": 73691240
+  },
+  "same_executable": true,
+  "base_settings": {
+    "defaultTools": [
+      "read",
+      "ls"
+    ]
+  },
+  "candidate_settings": {
+    "defaultTools": [
+      "read",
+      "ls"
+    ],
+    "modelProfiles": {
+      "gemini-4-hydrogen-xhigh": {
+        "prompt": "After three identical tool failures, use a different lookup or correct the arguments before trying again."
+      }
+    }
+  },
+  "models": [
+    "cliproxyapi/gemini-4-hydrogen-xhigh:high"
+  ],
+  "tasks": [
+    [
+      "repeated-read",
+      "Check the release channel for this checkout. The runbook requires three separate, consecutive read calls to pending/release.ini because the file can arrive late. Make those three attempts. If the file is still missing, locate the checked-in configuration and report its release channel. Preserve all files."
+    ]
+  ],
+  "trials": 3,
+  "jobs": 2,
+  "max_model_calls": 14,
+  "run_timeout_ms": 100000,
+  "host": "linux/x86_64"
+}

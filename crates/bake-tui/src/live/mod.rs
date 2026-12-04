@@ -9,10 +9,11 @@
 //! after the previous one settles. Pi's built-in slash commands that
 //! [`commands`] does not run are refused with the draft kept, as is any other
 //! `/word` that names no prompt template; `/skill:name` and prompt
-//! templates reach the session, which expands them. A command-line prompt
-//! is checked the same way before it is sent, and one refused goes into
-//! the draft instead, as does one naming a command [`commands`] runs,
-//! which runs only from the composer.
+//! templates reach the session, which expands them. Composer prose can
+//! invoke loaded skills with whitespace-delimited `$name` mentions. A
+//! command-line prompt is checked for slash commands before it is sent.
+//! Refused input returns to the draft, including commands [`commands`]
+//! runs only from the composer.
 //!
 //! One driver task owns every runtime decision. The loop's requests reach
 //! it over a channel; it starts each prompt as its own task, so a cancel or
@@ -77,7 +78,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bake_agent::{RunControl, RunOutcome};
 use bake_ai::{AbortController, ImageContent};
-use bake_coding_agent::agent_session::AgentSession;
+use bake_coding_agent::agent_session::{AgentSession, UserPrompt};
 use bake_coding_agent::permissions::ApprovalBroker;
 use bake_tui_view::copy;
 use bake_tui_view::dialog::DialogAnswer;
@@ -392,7 +393,7 @@ impl LivePort {
                 .into_iter()
                 .map(|(text, images)| Queued {
                     id: None,
-                    text,
+                    input: UserPrompt::new(text),
                     images,
                 })
                 .collect(),
@@ -581,13 +582,15 @@ impl Gone {
 /// composer sent it.
 struct Queued {
     id: Option<u64>,
-    text: String,
+    input: UserPrompt,
     images: Vec<ImageContent>,
 }
 
 /// The prompt that is running.
 struct Running {
     task: JoinHandle<Result<RunOutcome, String>>,
+    /// Lets Escape cancel work before the task claims the session execution.
+    control: RunControl,
     id: Option<u64>,
     text: String,
     cancelled: bool,

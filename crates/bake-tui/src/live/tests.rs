@@ -22,7 +22,7 @@ use bake_coding_agent::settings::Settings;
 use bake_coding_agent::system_prompt::SystemPromptOptions;
 use bake_tui_view::paste::{Image, ImageData};
 use bake_tui_view::runtime::{Pending, Prompt, Submission, Target};
-use bake_tui_view::transcript::CallState;
+use bake_tui_view::transcript::{CallState, InvokedSkill};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -1580,42 +1580,53 @@ fn the_session_summary_reads_in_plain_words() {
     assert_eq!(ago(i64::MAX), format!("{}d ago", i64::MAX / 60_000 / 1440));
 }
 
-#[test]
-fn live_port_publishes_skills_and_templates_and_rewrites_bare_skill_shorthand() {
-    use bake_coding_agent::prompt_templates::PromptTemplate;
-    use bake_coding_agent::skills::Skill;
-    use bake_tui_view::runtime::{DynamicCommand, DynamicCommandKind};
+struct SkillDir(std::path::PathBuf);
 
-    let dir = std::env::temp_dir().join(format!("bake-tui-skill-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    struct CleanDir(std::path::PathBuf);
-    impl Drop for CleanDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+impl SkillDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "bake-tui-skills-{}",
+            bake_coding_agent::session::id::uuid_v7()
+        ));
+        std::fs::create_dir(&dir).expect("create skill fixture directory");
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, description: &str, body: &str) -> bake_coding_agent::skills::Skill {
+        let path = self.0.join(format!("{name}.md"));
+        std::fs::write(&path, format!("---\nname: {name}\n---\n{body}")).expect("write skill");
+        bake_coding_agent::skills::Skill {
+            name: name.into(),
+            description: description.into(),
+            file_path: path.to_string_lossy().into_owned(),
+            base_dir: self.0.to_string_lossy().into_owned(),
+            source: "path".into(),
+            disable_model_invocation: false,
         }
     }
-    let _cleanup = CleanDir(dir.clone());
-    let skill_path = dir.join("SKILL.md");
-    std::fs::write(
-        &skill_path,
-        "---\nname: review\ndescription: Review code\n---\nCheck every invariant.",
-    )
-    .expect("write skill");
-    let skill = Skill {
-        name: "review".into(),
-        description: "Review\n\x1b[31mcode\x07 changes".into(),
-        file_path: skill_path.to_string_lossy().into_owned(),
-        base_dir: dir.to_string_lossy().into_owned(),
-        source: "path".into(),
-        disable_model_invocation: false,
-    };
+}
+
+impl Drop for SkillDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn skills_harness(
+    skills: Vec<bake_coding_agent::skills::Skill>,
+    tools: Vec<Arc<AgentTool>>,
+    prompts: Vec<(String, Vec<ImageContent>)>,
+    responses: Vec<FauxResponseStep>,
+) -> Harness {
+    use bake_coding_agent::prompt_templates::PromptTemplate;
 
     let runtime = test_runtime();
     let faux = faux(Some("test-key"));
     let manager = SessionManager::in_memory(Some("/tmp"), NewSessionOptions::default(), Vec::new())
         .expect("session");
     let mut system_prompt = SystemPromptOptions::new("/tmp");
-    system_prompt.skills = vec![skill];
+    system_prompt.skills = skills;
+    let active_tool_names = tools.iter().map(|tool| tool.name.clone()).collect();
     let mut session = runtime
         .block_on(AgentSession::create(AgentSessionOptions {
             session: manager,
@@ -1626,8 +1637,8 @@ fn live_port_publishes_skills_and_templates_and_rewrites_bare_skill_shorthand() 
             apis: Arc::clone(&faux.apis),
             settings: Settings::default(),
             thinking_level: None,
-            tools: Vec::new(),
-            active_tool_names: Vec::new(),
+            tools,
+            active_tool_names,
             tool_prompts: Vec::new(),
             system_prompt,
             docs_command: "bake docs".into(),
@@ -1648,7 +1659,7 @@ fn live_port_publishes_skills_and_templates_and_rewrites_bare_skill_shorthand() 
     let live = LiveSession {
         session,
         runtime: runtime.handle().clone(),
-        prompts: Vec::new(),
+        prompts,
         banner: None,
         notes: Vec::new(),
         update_check: None,
@@ -1660,15 +1671,34 @@ fn live_port_publishes_skills_and_templates_and_rewrites_bare_skill_shorthand() 
         commit_gate: None,
         gh: None,
     };
+    faux.provider.set_responses(responses);
     let (sender, updates) = std_mpsc::channel();
     let mut port = LivePort::start(live, move |update| sender.send(update).is_ok());
     port.begin();
-    let h = Harness {
+    Harness {
         runtime,
         faux: faux.provider,
         port: Some(port),
         updates,
+    }
+}
+
+#[test]
+fn live_port_publishes_skills_and_templates_and_rewrites_bare_skill_shorthand() {
+    use bake_tui_view::runtime::{DynamicCommand, DynamicCommandKind};
+
+    let dir = SkillDir::new();
+    let review = dir.write(
+        "review",
+        "Review\n\x1b[31mcode\x07 changes",
+        "Check every invariant.",
+    );
+    let skill = InvokedSkill {
+        name: review.name.clone(),
+        location: review.file_path.clone(),
+        instructions: "Check every invariant.".into(),
     };
+    let h = skills_harness(vec![review], Vec::new(), Vec::new(), Vec::new());
 
     // Startup publishes sanitized skills and templates.
     let seen = h.until(|u| matches!(u, RuntimeUpdate::Commands(_)));
@@ -1701,10 +1731,177 @@ fn live_port_publishes_skills_and_templates_and_rewrites_bare_skill_shorthand() 
     h.submit(Submission::FollowUp("/review src/lib.rs".into()));
     let updates = h.until_turn_end();
     assert_eq!(h.faux.call_count(), 1);
+    assert_eq!(
+        committed(&updates),
+        [
+            Row::SkillPrompt {
+                prompt: "src/lib.rs".into(),
+                skills: vec![skill.clone()],
+                images: 0,
+            },
+            Row::Answer("Looks good.".into())
+        ]
+    );
+
+    h.faux
+        .set_responses(vec![faux_assistant_message("Ready to review.").into()]);
+    h.submit(Submission::FollowUp("/skill:review".into()));
+    assert_eq!(
+        committed(&h.until_turn_end()),
+        [
+            Row::SkillPrompt {
+                prompt: String::new(),
+                skills: vec![skill],
+                images: 0,
+            },
+            Row::Answer("Ready to review.".into())
+        ]
+    );
+    h.stop();
+}
+
+#[test]
+fn composer_skill_mentions_expand_once_in_order_and_preserve_prose() {
+    let dir = SkillDir::new();
+    let review = dir.write("review", "Review the code", "Check every invariant.");
+    let audit = dir.write("audit", "Audit the changes", "Inspect the boundary.");
+    let notes = dir.write("notes", "Check notes", "Read the notebook.");
+    let expected_skills = vec![
+        InvokedSkill {
+            name: audit.name.clone(),
+            location: audit.file_path.clone(),
+            instructions: "Inspect the boundary.".into(),
+        },
+        InvokedSkill {
+            name: review.name.clone(),
+            location: review.file_path.clone(),
+            instructions: "Check every invariant.".into(),
+        },
+    ];
+    let (send, received) = std_mpsc::channel();
+    let record_prompt = FauxResponseStep::from_fn(move |context, _, _, _| {
+        let user_text = context.messages().iter().rev().find_map(|message| {
+            if let bake_ai::Message::User(user) = message {
+                Some(bake_ai::utils::text::user_content_text(&user.content, ""))
+            } else {
+                None
+            }
+        });
+        send.send(user_text.expect("model request user prompt"))
+            .expect("record model request");
+        Ok(faux_assistant_message("Recorded."))
+    });
+    let cli = "Review this with $audit";
+    let h = skills_harness(
+        vec![review, audit, notes],
+        Vec::new(),
+        vec![(cli.into(), Vec::new())],
+        vec![faux_assistant_message("Ready.").into(), record_prompt],
+    );
+    assert_eq!(
+        committed(&h.until_turn_end()),
+        [Row::User(cli.into()), Row::Answer("Ready.".into())]
+    );
+
+    let draft = "Please $audit\u{2003}@\"my $notes docs\" $review\ncheck this with $audit, $audit and $unknown.  ";
+    h.submit(Submission::FollowUp(draft.into()));
+    let model_text = received.recv_timeout(PATIENCE).expect("model request");
+    assert!(model_text.ends_with(draft), "{model_text}");
+    assert_eq!(model_text.matches("<skill name=\"audit\"").count(), 1);
+    assert_eq!(model_text.matches("<skill name=\"review\"").count(), 1);
     assert!(
-        committed(&updates).iter().any(|row| matches!(
-            row,
-            Row::User(text) if text.contains("<skill name=\"review\"") && text.contains("Check every invariant.") && text.contains("src/lib.rs")
+        !model_text.contains("<skill name=\"notes\""),
+        "{model_text}"
+    );
+    assert!(
+        model_text.starts_with("<skill name=\"audit\""),
+        "{model_text}"
+    );
+    assert!(model_text.contains("Inspect the boundary."), "{model_text}");
+    assert!(
+        model_text.contains("Check every invariant."),
+        "{model_text}"
+    );
+    let updates = h.until_turn_end();
+    assert_eq!(
+        committed(&updates),
+        [
+            Row::SkillPrompt {
+                prompt: draft.into(),
+                skills: expected_skills,
+                images: 0,
+            },
+            Row::Answer("Recorded.".into())
+        ]
+    );
+    assert_eq!(
+        updates.last(),
+        Some(&RuntimeUpdate::TurnEnded(Outcome::Completed))
+    );
+
+    h.faux
+        .set_responses(vec![faux_assistant_message("Deploying.").into()]);
+    h.submit(Submission::FollowUp("/deploy $audit".into()));
+    assert_eq!(
+        committed(&h.until_turn_end()),
+        [
+            Row::User("Deploy to $audit.".into()),
+            Row::Answer("Deploying.".into())
+        ]
+    );
+    h.stop();
+}
+
+#[test]
+fn a_steer_with_skill_mentions_returns_the_draft_on_cancel_and_expands_when_sent() {
+    let dir = SkillDir::new();
+    let review = dir.write("review", "Review the code", "Check every invariant.");
+    let gate = Arc::new(Notify::new());
+    let call_gate = |id| {
+        faux_assistant_blocks(
+            vec![faux_tool_call("gate", json!({}), Some(id))],
+            StopReason::ToolUse,
+        )
+        .into()
+    };
+    let h = skills_harness(
+        vec![review],
+        vec![gate_tool(&gate)],
+        Vec::new(),
+        vec![call_gate("first-call")],
+    );
+    h.submit_id(1, Submission::FollowUp("start".into()));
+    h.until(|update| update == &RuntimeUpdate::Phase("gate".into()));
+    let draft = "Also $review this part";
+    h.submit_id(2, Submission::Steer(draft.into()));
+    let updates = h.until(|update| update == &RuntimeUpdate::Admitted(2));
+    assert!(updates.contains(&RuntimeUpdate::Pending(vec![Pending {
+        text: draft.into(),
+        target: Target::NextStep,
+    }])));
+    h.port().request(Request::Cancel);
+    let updates = h.until_turn_end();
+    assert!(updates.contains(&RuntimeUpdate::Returned(vec![draft.into()])));
+    assert_eq!(
+        updates.last(),
+        Some(&RuntimeUpdate::TurnEnded(Outcome::Interrupted))
+    );
+    assert_eq!(h.faux.call_count(), 1);
+
+    h.faux.set_responses(vec![
+        call_gate("second-call"),
+        faux_assistant_message("Steered.").into(),
+    ]);
+    h.submit_id(3, Submission::FollowUp("try again".into()));
+    h.until(|update| update == &RuntimeUpdate::Phase("gate".into()));
+    h.submit_id(4, Submission::Steer(draft.into()));
+    h.until(|update| update == &RuntimeUpdate::Admitted(4));
+    gate.notify_one();
+    let updates = h.until_turn_end();
+    assert!(
+        committed(&updates).iter().any(|row| matches!(row,
+            Row::SkillPrompt { prompt, skills, images: 0 }
+                if prompt == draft && skills.len() == 1 && skills[0].name == "review"
         )),
         "{updates:#?}"
     );

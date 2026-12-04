@@ -2065,6 +2065,14 @@ fn render_region(
         // armed, and says so until then.
         mode.placeholder = copy::PLACEHOLDER_PREPARING;
         mode.hint = (area.width >= mode::HINT_MIN_COLUMNS).then_some(copy::HINT_PREPARING);
+    } else if app.mode() == mode::Mode::Idle
+        && app.draft.is_empty()
+        && app
+            .dynamic_commands()
+            .iter()
+            .any(|command| command.kind == crate::runtime::DynamicCommandKind::Skill)
+    {
+        mode.placeholder = copy::PLACEHOLDER_SKILLS;
     }
     let below_label = if below > 0 {
         Some(format!("+{below} {}", copy::BELOW))
@@ -2546,7 +2554,7 @@ fn render_menu(app: &State, area: Rect, buf: &mut Buffer) {
         render_file_menu(app, &menu, area, buf);
         return;
     }
-    let Some(menu) = app.menu() else {
+    let Some((menu, mention_start)) = app.composer_menu() else {
         if let Some(command) = app.usage() {
             let text = format!(
                 "/{} {}  {}",
@@ -2564,7 +2572,12 @@ fn render_menu(app: &State, area: Rect, buf: &mut Buffer) {
     };
     if menu.entries.is_empty() {
         let row = Rect::new(area.x, area.y, area.width, 1);
-        status_row(app, copy::NO_COMPLETIONS, false, row, buf);
+        let message = if mention_start.is_some() {
+            copy::NO_SKILLS
+        } else {
+            copy::NO_COMPLETIONS
+        };
+        status_row(app, message, false, row, buf);
         return;
     }
     let width = usize::from(area.width);
@@ -2591,9 +2604,10 @@ fn render_menu(app: &State, area: Rect, buf: &mut Buffer) {
     } else {
         "▸"
     };
+    let prefix = if mention_start.is_some() { '$' } else { '/' };
     for (i, command) in menu.entries.iter().enumerate().skip(first).take(shown) {
         let active = i == menu.selected;
-        let raw_name = format!("/{}", command.name);
+        let raw_name = format!("{prefix}{}", command.name);
         let name = fit(&raw_name, name_max);
         let raw_about = match command.hint.as_deref() {
             Some(hint) => format!("{hint}  {}", command.description),
@@ -6101,6 +6115,12 @@ mod tests {
             ])),
         );
 
+        let (rows, _) = draw(&mut app, 80, 30);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Type a draft · $ mentions a skill"))
+        );
+
         // Typing `/` shows built-ins first with the updated total count.
         key(&mut app, Key::Char('/'));
         let (rows, _) = draw(&mut app, 80, 30);
@@ -6136,6 +6156,23 @@ mod tests {
             rows[first + 1].trim_end(),
             "    /skill:release-notes  Write release notes from commits"
         );
+
+        // The same skills can be mentioned in prose, without listing commands or templates.
+        update(
+            &mut app,
+            Msg::Key(KeyInput::new(Key::Char('u'), Mods::CTRL)),
+        );
+        for c in "check $rvw".chars() {
+            key(&mut app, Key::Char(c));
+        }
+        let (rows, _) = draw(&mut app, 80, 30);
+        let first = row_index(&rows, "▸ $review");
+        assert_eq!(rows[first].trim_end(), "  ▸ $review  Review code changes");
+        key(&mut app, Key::Tab);
+        let (rows, cursor) = draw(&mut app, 80, 30);
+        let input = row_index(&rows, "❯ check $review");
+        assert_eq!(cursor, Position::new(18, input as u16));
+        assert!(app.menu().is_none());
 
         // 60 skills stay bounded to MENU_ROWS + 1 count row and wrap cleanly.
         let sixty: Vec<DynamicCommand> = (1..=60)

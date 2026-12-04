@@ -145,7 +145,11 @@ impl Driver {
     /// Sends the pending panel: the session's queues and the driver's own.
     pub(super) fn publish_pending(&self) {
         let queued = self.session.queued_messages();
-        let waiting: Vec<String> = self.waiting.iter().map(|q| q.text.clone()).collect();
+        let waiting: Vec<String> = self
+            .waiting
+            .iter()
+            .map(|q| q.input.draft().to_owned())
+            .collect();
         let update = self
             .projector
             .lock()

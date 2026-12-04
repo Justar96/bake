@@ -27,7 +27,7 @@ pub(super) type Completion = tokio::sync::watch::Sender<Option<RunOutcome>>;
 
 pub(super) enum Input {
     Prompt {
-        text: String,
+        prompt: UserPrompt,
         images: Vec<ImageContent>,
     },
     Notices,
@@ -177,8 +177,8 @@ impl PromptExecution {
                     }
                 }
                 let outcome = match input {
-                    Input::Prompt { text, images } => {
-                        self.prompt_inner(&text, images, control).await
+                    Input::Prompt { prompt, images } => {
+                        self.prompt_inner(prompt, images, control).await
                     }
                     Input::Notices => self.deliver_notices(&execution).await,
                     Input::Continue => {
@@ -252,16 +252,16 @@ impl PromptExecution {
 
     async fn prepare_user_input(
         &self,
-        text: &str,
+        prompt: UserPrompt,
         images: Vec<ImageContent>,
         model: Option<Model>,
-    ) -> Result<(String, Vec<ImageContent>), String> {
+    ) -> Result<(UserPrompt, Vec<ImageContent>), String> {
         prepare_user_input(
             &self.work,
             &self.prompt_options,
             &self.prompt_templates,
             &self.settings,
-            text,
+            prompt,
             images,
             model,
         )
@@ -863,7 +863,7 @@ impl PromptExecution {
 
     async fn prompt_inner(
         &self,
-        text: &str,
+        prompt: UserPrompt,
         images: Vec<ImageContent>,
         control: &RunControl,
     ) -> Result<RunOutcome, String> {
@@ -900,10 +900,14 @@ impl PromptExecution {
         if let Some(outcome) = control.stopped() {
             return Ok(outcome);
         }
-        let (text, images) = self.prepare_user_input(text, images, Some(model)).await?;
+        let (prompt, images) = self.prepare_user_input(prompt, images, Some(model)).await?;
+        let text = prompt.text;
         // Preparation may outlast a shutdown or a failed write.
         if let Some(reason) = self.closed_reason() {
             return Err(reason);
+        }
+        if let Some(outcome) = control.stopped() {
+            return Ok(outcome);
         }
         // The first prompt waits for MCP servers still connecting, so their
         // tools are declared in its first request, as Pi's
@@ -1159,26 +1163,43 @@ pub(super) async fn prepare_user_input(
     prompt_options: &SystemPromptOptions,
     prompt_templates: &[PromptTemplate],
     settings: &SharedSettings,
-    text: &str,
+    mut prompt: UserPrompt,
     images: Vec<ImageContent>,
     model: Option<Model>,
-) -> Result<(String, Vec<ImageContent>), String> {
+) -> Result<(UserPrompt, Vec<ImageContent>), String> {
     let shut_down = || "The session is shut down.".to_owned();
-    let mut text = if text.starts_with("/skill:") {
-        let skills = prompt_options.skills.clone();
-        let command = text.to_owned();
-        // The gate owns the work, so shutdown waits for it even when
-        // this future is dropped.
-        work.spawn_blocking(move || expand_skill_command(&command, &skills))
-            .map_err(|_| shut_down())?
-            .await
-            .unwrap_or_else(|_| text.to_owned())
-    } else {
-        text.to_owned()
-    };
-    text = expand_prompt_template(&text, prompt_templates);
+    if !matches!(prompt.skills, SkillExpansion::Expanded { .. }) {
+        let inline = matches!(prompt.skills, SkillExpansion::Mentions)
+            && !prompt.text.trim_start().starts_with('/')
+            && prompt.text.contains('$')
+            && !prompt_options.skills.is_empty();
+        if inline || prompt.text.starts_with("/skill:") {
+            let skills = prompt_options.skills.clone();
+            let text = prompt.text.clone();
+            // Shutdown waits for these reads even if the waiter is dropped.
+            let expanded = work
+                .spawn_blocking(move || {
+                    if inline {
+                        expand_skill_mentions(&text, &skills)
+                    } else {
+                        Some(expand_skill_command(&text, &skills))
+                    }
+                })
+                .map_err(|_| shut_down())?
+                .await
+                .ok()
+                .flatten();
+            if let Some(expanded) = expanded {
+                let draft = std::mem::replace(&mut prompt.text, expanded);
+                if inline {
+                    prompt.skills = SkillExpansion::Expanded { draft };
+                }
+            }
+        }
+        prompt.text = expand_prompt_template(&prompt.text, prompt_templates);
+    }
     if images.is_empty() {
-        return Ok((text, images));
+        return Ok((prompt, images));
     }
     let auto_resize = read_settings(settings).image_auto_resize();
     let resize_options = model
@@ -1190,7 +1211,8 @@ pub(super) async fn prepare_user_input(
         .await
         .map_err(|error| format!("Image processing task failed: {error}"))?;
     if !hints.is_empty() {
-        text = format!("{text}\n\n{}", hints.join("\n"));
+        prompt.text.push_str("\n\n");
+        prompt.text.push_str(&hints.join("\n"));
     }
-    Ok((text, normalized))
+    Ok((prompt, normalized))
 }

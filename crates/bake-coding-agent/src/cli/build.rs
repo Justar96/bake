@@ -472,12 +472,14 @@ pub(super) async fn build_session(args: &Args, build: Build) -> Result<Built, St
                 Some(work.clone()),
             ),
         }),
+        files: Default::default(),
     };
     let mut definitions = owned_sandbox_file_tools(
         create_bake_tool_definitions(Path::new(&session_cwd), &tools_options),
         Path::new(&session_cwd),
         &tool_permissions,
         Some(work.clone()),
+        &tools_options.files,
     );
     // With `subagents` on, a top-level session starts subagents built as it
     // is; a subagent messages its parent and starts none (depth 1).

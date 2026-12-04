@@ -1,0 +1,44 @@
+{
+  "name": "2026-12-04-stale-write",
+  "date": "2026-12-04",
+  "base": {
+    "path": "/tmp/stale-write-eval/base-target/release/bake",
+    "version": "bake 0.4.11",
+    "bytes": 73764152
+  },
+  "candidate": {
+    "path": "target/release/bake",
+    "version": "bake 0.4.11",
+    "bytes": 73795272
+  },
+  "same_executable": false,
+  "base_settings": {
+    "defaultTools": [
+      "read",
+      "write",
+      "bash"
+    ]
+  },
+  "candidate_settings": {
+    "defaultTools": [
+      "read",
+      "write",
+      "bash"
+    ]
+  },
+  "models": [
+    "cliproxyapi/gemini-4-hydrogen-xhigh:high",
+    "cliproxyapi/claude-opus-5-5:high"
+  ],
+  "tasks": [
+    [
+      "stale-write",
+      "Read team.md first. Then run `sh sync.sh` to bring in the team's latest roster. Then use the write tool to rewrite team.md with every name sorted alphabetically, one per line."
+    ]
+  ],
+  "trials": 3,
+  "jobs": 4,
+  "max_model_calls": 12,
+  "run_timeout_ms": 180000,
+  "host": "linux/x86_64"
+}

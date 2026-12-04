@@ -125,6 +125,19 @@ pub struct Context {
     pub candidate_settings: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Independent evidence behind a sample's verdict. Older records omit this field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Execution {
+    /// OS exit code, absent when the child died from a signal.
+    pub exit_code: Option<i32>,
+    /// Whether the runner timed out and stopped the process.
+    pub timed_out: bool,
+    /// Terminal event reported by Bake, if one reached the runner.
+    pub result_subtype: Option<String>,
+    /// Whether the task checker passed, absent when it did not run.
+    pub check_passed: Option<bool>,
+}
+
 /// The record of one sample, one line of `samples.jsonl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
@@ -136,15 +149,20 @@ pub struct Sample {
     pub arm: Arm,
     /// The trial number.
     pub trial: u32,
-    /// Whether the run ended in `success` and the task's check passed.
+    /// Whether the run exited cleanly, reported success and passed the task check.
     pub passed: bool,
-    /// The result object's `subtype`, or why there is none: `no_result`,
-    /// `timed_out`, `setup_failed`, or `start_failed`.
+    /// The result subtype or runner outcome, including a process or check failure.
     pub outcome: String,
     /// The run's or the runner's error, or the end of a failed check's
     /// output.
     pub error: Option<String>,
-    /// Whether the run printed a result object, so its measures count.
+    /// Process, result and checker evidence for runs observed by this runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<Execution>,
+    /// Intervention counts observed in this run's stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interventions: Option<stream::Interventions>,
+    /// Whether the run printed a result object with its usage measures.
     pub measured: bool,
     /// Model requests admitted.
     pub model_calls: u64,
@@ -186,6 +204,8 @@ impl Sample {
             passed: false,
             outcome: outcome.to_owned(),
             error: Some(error),
+            execution: None,
+            interventions: None,
             measured: false,
             model_calls: 0,
             turns: 0,
@@ -395,30 +415,66 @@ async fn run_in(spec: &SampleSpec, context: &Context, dirs: &SampleDirs) -> Samp
         let _ = fs::write(dirs.root.join("stderr.txt"), &finished.stderr);
     }
     let measures = stream::parse(&finished.stdout);
+    let mut execution = Execution {
+        exit_code: finished.code,
+        timed_out: finished.timed_out,
+        result_subtype: measures
+            .result
+            .as_ref()
+            .map(|result| result.subtype.clone()),
+        check_passed: None,
+    };
+    let mut sample = Sample::unmeasured(spec, "no_result", process::tail(&finished.stderr, 600));
+    sample.interventions = Some(measures.interventions);
+    sample.tool_calls = measures.tool_calls;
+    sample.nested_calls = measures.nested_calls;
+    sample.tool_errors = measures.tool_errors;
+    sample.tool_responses = measures.tool_responses;
+    sample.batched_responses = measures.batched_responses;
+    if finished.timed_out {
+        sample.outcome = "timed_out".into();
+        sample.error = Some(format!("run exceeded {} s", started.elapsed().as_secs()));
+    }
     let Some(result) = measures.result else {
-        let (outcome, error) = if finished.timed_out {
-            (
-                "timed_out",
-                format!("no result after {} s", started.elapsed().as_secs()),
-            )
-        } else {
-            ("no_result", process::tail(&finished.stderr, 600))
+        sample.execution = Some(execution);
+        return sample;
+    };
+    let mut check_error = None;
+    if result.subtype == "success" {
+        check_error = match fs::write(&dirs.answer, &result.answer) {
+            Ok(()) => match dirs.check(&spec.task).await {
+                Ok(failure) => {
+                    execution.check_passed = Some(failure.is_none());
+                    failure
+                }
+                Err(error) => Some(error),
+            },
+            Err(error) => Some(format!(
+                "cannot save the answer for the task check: {error}"
+            )),
         };
-        return Sample::unmeasured(spec, outcome, error);
-    };
-    let _ = fs::write(&dirs.answer, &result.answer);
-    let (passed, error) = if result.subtype == "success" {
-        match dirs.check(&spec.task).await {
-            Ok(None) => (true, None),
-            Ok(Some(failure)) | Err(failure) => (false, Some(failure)),
-        }
-    } else {
-        (false, result.error.clone())
-    };
+    }
+    if !finished.timed_out {
+        (sample.outcome, sample.error) = if result.subtype != "success" {
+            (result.subtype, result.error)
+        } else if finished.code != Some(0) {
+            let reason = finished.code.map_or_else(
+                || "terminated by signal".to_owned(),
+                |code| format!("exited with {code}"),
+            );
+            (
+                "process_failed".into(),
+                Some(format!("Bake reported success and {reason}")),
+            )
+        } else if check_error.is_some() {
+            ("check_failed".into(), check_error)
+        } else {
+            sample.passed = true;
+            ("success".into(), None)
+        };
+    }
     Sample {
-        passed,
-        outcome: result.subtype,
-        error,
+        execution: Some(execution),
         measured: true,
         model_calls: result.model_calls,
         turns: result.turns,
@@ -429,12 +485,7 @@ async fn run_in(spec: &SampleSpec, context: &Context, dirs: &SampleDirs) -> Samp
         cache_write: result.cache_write,
         total_tokens: result.total_tokens,
         cost_usd: result.cost_usd,
-        tool_calls: measures.tool_calls,
-        nested_calls: measures.nested_calls,
-        tool_errors: measures.tool_errors,
-        tool_responses: measures.tool_responses,
-        batched_responses: measures.batched_responses,
-        ..Sample::unmeasured(spec, "", String::new())
+        ..sample
     }
 }
 

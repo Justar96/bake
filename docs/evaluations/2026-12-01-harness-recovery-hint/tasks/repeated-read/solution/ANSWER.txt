@@ -1,0 +1,1 @@
+The checked-in release channel is juniper-72.

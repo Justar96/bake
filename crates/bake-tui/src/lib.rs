@@ -17,6 +17,7 @@ mod input;
 mod lifecycle;
 pub mod live;
 mod port;
+mod probe;
 mod terminal;
 // Read on Windows only; tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]

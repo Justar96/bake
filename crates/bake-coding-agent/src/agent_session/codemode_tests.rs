@@ -1007,6 +1007,7 @@ async fn nested_calls_meet_the_preset_and_its_approvals() {
             &ws,
             &permissions,
             Some(work.clone()),
+            &Default::default(),
         )
         .into_iter()
         .map(|definition| Arc::new(definition.tool))

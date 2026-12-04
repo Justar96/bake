@@ -15,7 +15,7 @@ use super::*;
 /// older queue after a newer one.
 #[derive(Default)]
 pub(super) struct Queue {
-    messages: Mutex<QueuedMessages>,
+    messages: Mutex<QueuedPrompts>,
     drain: Mutex<Drain>,
 }
 
@@ -28,7 +28,7 @@ struct Drain {
 }
 
 impl Queue {
-    pub(super) fn lock(&self) -> MutexGuard<'_, QueuedMessages> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, QueuedPrompts> {
         self.messages.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -49,7 +49,7 @@ impl Queue {
         }
         loop {
             self.drain().changed = false;
-            let snapshot = self.lock().clone();
+            let snapshot = self.lock().snapshot();
             core.emit(&SessionEvent::QueueUpdate {
                 steering: &snapshot.steering,
                 follow_up: &snapshot.follow_up,
@@ -79,16 +79,87 @@ impl QueuedMessages {
     pub fn is_empty(&self) -> bool {
         self.steering.is_empty() && self.follow_up.is_empty()
     }
+}
+
+/// A user prompt whose preparation follows its source.
+#[derive(Debug)]
+pub struct UserPrompt {
+    pub(super) text: String,
+    pub(super) skills: SkillExpansion,
+}
+
+#[derive(Debug)]
+pub(super) enum SkillExpansion {
+    SlashCommands,
+    Mentions,
+    Expanded { draft: String },
+}
+
+impl UserPrompt {
+    /// Creates a prompt with the session's usual slash-command expansion.
+    pub fn new(text: String) -> Self {
+        Self {
+            text,
+            skills: SkillExpansion::SlashCommands,
+        }
+    }
+
+    /// Creates a composer prompt that also expands whitespace-delimited
+    /// `$name` mentions in prose. Slash-led input and quoted file mentions
+    /// use their usual handling.
+    pub fn composer(text: String) -> Self {
+        Self {
+            text,
+            skills: SkillExpansion::Mentions,
+        }
+    }
+
+    /// The text to show or return to the user while the prompt is pending.
+    pub fn draft(&self) -> &str {
+        match &self.skills {
+            SkillExpansion::Expanded { draft } => draft,
+            SkillExpansion::SlashCommands | SkillExpansion::Mentions => &self.text,
+        }
+    }
+
+    /// Takes the original composer text, or the queued text for other input.
+    pub fn into_draft(self) -> String {
+        match self.skills {
+            SkillExpansion::Expanded { draft } => draft,
+            SkillExpansion::SlashCommands | SkillExpansion::Mentions => self.text,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct QueuedPrompts {
+    steering: Vec<UserPrompt>,
+    follow_up: Vec<UserPrompt>,
+}
+
+impl QueuedPrompts {
+    fn snapshot(&self) -> QueuedMessages {
+        fn drafts(prompts: &[UserPrompt]) -> Vec<String> {
+            prompts
+                .iter()
+                .map(|prompt| prompt.draft().to_owned())
+                .collect()
+        }
+        QueuedMessages {
+            steering: drafts(&self.steering),
+            follow_up: drafts(&self.follow_up),
+        }
+    }
 
     /// Pi's `message_start` bookkeeping: a delivered user prompt leaves the
     /// steering queue first, else the follow-up queue. Returns whether the
     /// queue changed.
     pub(super) fn delivered(&mut self, text: &str) -> bool {
-        if let Some(index) = self.steering.iter().position(|queued| queued == text) {
+        if let Some(index) = self.steering.iter().position(|queued| queued.text == text) {
             self.steering.remove(index);
             return true;
         }
-        if let Some(index) = self.follow_up.iter().position(|queued| queued == text) {
+        if let Some(index) = self.follow_up.iter().position(|queued| queued.text == text) {
             self.follow_up.remove(index);
             return true;
         }
@@ -214,24 +285,60 @@ impl AgentSession {
     /// with the next prompt's first turn. Refused once the session is shut
     /// down or a session write has failed.
     pub async fn steer(&self, text: &str, images: Vec<ImageContent>) -> Result<(), String> {
-        self.queue_user_input(text, images, true).await
+        self.steer_input(UserPrompt::new(text.to_owned()), images)
+            .await
+    }
+
+    /// Queues a sourced prompt with the same delivery and refusal rules
+    /// as [`Self::steer`].
+    pub async fn steer_input(
+        &self,
+        prompt: UserPrompt,
+        images: Vec<ImageContent>,
+    ) -> Result<(), String> {
+        self.queue_user_input(prompt, images, true).await
     }
 
     /// Pi's `followUp`: like [`Self::steer`], but delivered only when the
     /// agent would otherwise stop.
     pub async fn follow_up(&self, text: &str, images: Vec<ImageContent>) -> Result<(), String> {
-        self.queue_user_input(text, images, false).await
+        self.queue_user_input(UserPrompt::new(text.to_owned()), images, false)
+            .await
     }
 
     /// The prompts queued and not delivered yet, Pi's
     /// `getSteeringMessages` and `getFollowUpMessages`.
     pub fn queued_messages(&self) -> QueuedMessages {
-        self.queue.lock().clone()
+        self.queue.lock().snapshot()
     }
 
     /// Pi's `clearQueue`: empties both queues, the agent's included, and
     /// returns what they held, so an interface can give the text back.
     pub fn clear_queue(&self) -> QueuedMessages {
+        let taken = self.take_queued_prompts();
+        QueuedMessages {
+            steering: taken
+                .steering
+                .into_iter()
+                .map(UserPrompt::into_draft)
+                .collect(),
+            follow_up: taken
+                .follow_up
+                .into_iter()
+                .map(UserPrompt::into_draft)
+                .collect(),
+        }
+    }
+
+    /// Clears both queues and returns their pending inputs in steering order
+    /// followed by follow-ups.
+    /// Each input can be resubmitted or returned to the composer as a draft.
+    pub fn clear_queued_inputs(&self) -> Vec<UserPrompt> {
+        let taken = self.take_queued_prompts();
+        taken.steering.into_iter().chain(taken.follow_up).collect()
+    }
+
+    fn take_queued_prompts(&self) -> QueuedPrompts {
         let taken = {
             let mut queued = self.queue.lock();
             self.agent.clear_all_queues();
@@ -257,14 +364,23 @@ impl AgentSession {
     /// is queued under a permit, so admission cannot outlive shutdown.
     async fn queue_user_input(
         &self,
-        text: &str,
+        prompt: UserPrompt,
         images: Vec<ImageContent>,
         steer: bool,
     ) -> Result<(), String> {
         if let Some(reason) = self.closed_reason() {
             return Err(reason);
         }
-        let (text, images) = self.prepare_user_input(text, images, self.model()).await?;
+        let (prompt, images) = prompt_execution::prepare_user_input(
+            &self.work,
+            &self.prompt_options,
+            &self.prompt_templates,
+            &self.settings,
+            prompt,
+            images,
+            self.model(),
+        )
+        .await?;
         let context = match self.hooks.get() {
             Some(installed) => {
                 hooks::before_queued_prompt(
@@ -272,7 +388,7 @@ impl AgentSession {
                     Arc::clone(&self.core),
                     Arc::clone(&self.persist_error),
                     self.agent.messages(),
-                    text.clone(),
+                    prompt.text.clone(),
                 )
                 .await?
             }
@@ -289,7 +405,9 @@ impl AgentSession {
         let Some(_permit) = permit else {
             return Err("The session is shut down.".into());
         };
-        let mut content = vec![UserContentBlock::Text(TextContent::new(text.clone()))];
+        let mut content = vec![UserContentBlock::Text(TextContent::new(
+            prompt.text.clone(),
+        ))];
         content.extend(images.into_iter().map(UserContentBlock::Image));
         let message = UserMessage {
             content: UserContent::Blocks(content),
@@ -302,33 +420,14 @@ impl AgentSession {
         {
             let mut queued = self.queue.lock();
             if steer {
-                queued.steering.push(text);
+                queued.steering.push(prompt);
                 self.agent.steer_all(unit);
             } else {
-                queued.follow_up.push(text);
+                queued.follow_up.push(prompt);
                 self.agent.follow_up_all(unit);
             }
         }
         self.queue.announce(&self.core);
         Ok(())
-    }
-
-    /// Expands prompt commands and normalizes images under the session gate.
-    pub(super) async fn prepare_user_input(
-        &self,
-        text: &str,
-        images: Vec<ImageContent>,
-        model: Option<Model>,
-    ) -> Result<(String, Vec<ImageContent>), String> {
-        prompt_execution::prepare_user_input(
-            &self.work,
-            &self.prompt_options,
-            &self.prompt_templates,
-            &self.settings,
-            text,
-            images,
-            model,
-        )
-        .await
     }
 }

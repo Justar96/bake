@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use crate::tools::definition::{
     ABORTED, ToolDefinition, aborted, boxed, number_arg, run_blocking_abortable, string_arg,
 };
+use crate::tools::file_versions::{self, FileVersions};
 use crate::tools::head::HeadCollector;
 use crate::tools::image::{self, ImageResizeOptions, ProcessedImage};
 use crate::tools::js::{as_index, number_to_string, slice_index};
@@ -129,14 +130,16 @@ fn output_schema() -> Value {
 
 /// Pi's `createReadToolDefinition`.
 pub fn create_read_tool_definition(cwd: &Path, options: ReadToolOptions) -> ToolDefinition {
-    owned_read_tool_definition(cwd, options, None)
+    owned_read_tool_definition(cwd, options, None, FileVersions::new())
 }
 
-/// The native read whose blocking worker belongs to the session's gate.
+/// The native read whose blocking worker belongs to the session's gate,
+/// recording each file it reads in `files`.
 pub(crate) fn owned_read_tool_definition(
     cwd: &Path,
     options: ReadToolOptions,
     owner: Option<crate::owned_work::WorkGate>,
+    files: FileVersions,
 ) -> ToolDefinition {
     let cwd = cwd.to_path_buf();
     let options = Arc::new(options);
@@ -148,7 +151,14 @@ pub(crate) fn owned_read_tool_definition(
         move |_id, args, signal, _update, _ctx| {
             let cwd = cwd.clone();
             let options = Arc::clone(&options);
-            boxed(execute(cwd, options, args, signal, owner.clone()))
+            boxed(execute(
+                cwd,
+                options,
+                args,
+                signal,
+                owner.clone(),
+                files.clone(),
+            ))
         },
     );
     tool.output_schema = Some(output_schema());
@@ -178,6 +188,7 @@ async fn execute(
     args: Value,
     signal: Option<AbortSignal>,
     owner: Option<crate::owned_work::WorkGate>,
+    files: FileVersions,
 ) -> Result<AgentToolResult, String> {
     if aborted(signal.as_ref()) {
         return Err(ABORTED.into());
@@ -206,6 +217,7 @@ async fn execute(
             resize,
             non_vision,
             signal: work_signal.as_ref(),
+            files: &files,
         };
         read(&request)
     })
@@ -248,6 +260,7 @@ struct ReadRequest<'a> {
     resize: ImageResizeOptions,
     non_vision: bool,
     signal: Option<&'a AbortSignal>,
+    files: &'a FileVersions,
 }
 
 type ReadOutput = (Vec<UserContentBlock>, Option<Value>);
@@ -260,11 +273,16 @@ fn read(request: &ReadRequest<'_>) -> Result<ReadOutput, String> {
     let absolute = resolve_read_path(request.path, request.cwd)?;
     node_error::access(&absolute, false)
         .map_err(|error| node_error::message(&error, "access", Some(&absolute)))?;
+    // The version comes first, so a change made while the file is read
+    // counts as unseen.
+    let seen = file_versions::current(&absolute);
     let mime = sniff(&absolute)?;
-    match mime {
+    let output = match mime {
         Some(mime) => read_image(request, &absolute, mime),
         None => read_text(request, &absolute),
-    }
+    }?;
+    request.files.record(&absolute, seen);
+    Ok(output)
 }
 
 fn sniff(path: &Path) -> Result<Option<&'static str>, String> {

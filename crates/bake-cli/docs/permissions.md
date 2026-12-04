@@ -4,6 +4,8 @@ Each session has a permission: a sandbox mode, which bounds where the `bash`, `w
 
 New sessions have full access, as in Pi: the `danger-full-access` mode with the `never` policy. Tools change any file the user can, `bash` runs unconfined, and nothing asks. To keep the sandbox, set `"permission": { "defaultPreset": "workspace-write" }` in `settings.json`, pass `--permission workspace-write`, or switch with `/permission` (below).
 
+If Bake cannot read an existing `settings.json`, it stops before opening a session. Repair the file to resume with your configured permissions.
+
 ## Sandbox modes
 
 | Mode | Effect |

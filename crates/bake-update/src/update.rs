@@ -83,6 +83,25 @@ pub enum Outcome {
     NoPrevious { current: String },
 }
 
+/// A step of a run in progress, for a command line that shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    /// Fetching and verifying the signed release manifest.
+    Checking,
+    /// Downloading `version`'s archive: the bytes `received` so far of
+    /// the `total` the manifest states.
+    Downloading {
+        version: String,
+        received: u64,
+        total: u64,
+    },
+    /// Unpacking `version` and running its self-check.
+    Verifying { version: String },
+}
+
+/// Where an [`Updater`] reports its [`Progress`].
+pub type Reporter = Arc<dyn Fn(&Progress) + Send + Sync>;
+
 /// One native install and the route it updates from.
 pub struct Updater {
     /// The install root.
@@ -96,6 +115,8 @@ pub struct Updater {
     pub running: String,
     pub effects: Arc<dyn Effects>,
     pub check: Arc<dyn CandidateCheck>,
+    /// Told each step as the run reaches it; nothing by default.
+    pub progress: Reporter,
 }
 
 impl Updater {
@@ -133,7 +154,15 @@ impl Updater {
             running: running.to_owned(),
             effects: Arc::new(HostEffects),
             check: Arc::new(SelfCheck::default()),
+            progress: Arc::new(|_: &Progress| {}),
         }
+    }
+
+    /// This updater, reporting each step to `progress`.
+    #[must_use]
+    pub fn reporting(mut self, progress: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
+        self.progress = Arc::new(progress);
+        self
     }
 
     /// The release the next command runs: the pointer's, or this
@@ -154,6 +183,7 @@ impl Updater {
     /// The manifest's own failures; an older published version is
     /// refused here too, so a check cannot report a downgrade as news.
     pub async fn check_only(&self) -> Result<Outcome, UpdateError> {
+        (self.progress)(&Progress::Checking);
         let manifest = self.source.fetch_manifest().await?;
         let installed = self.installed();
         match compare_versions(&manifest.version, &installed) {
@@ -178,6 +208,7 @@ impl Updater {
     /// Every failure leaves `current` where it was; the error says which
     /// step refused.
     pub async fn update(&self, force: Option<&str>) -> Result<Outcome, UpdateError> {
+        (self.progress)(&Progress::Checking);
         let manifest = self.source.fetch_manifest().await?;
         let artifact = manifest.artifact(&self.target).cloned().ok_or_else(|| {
             UpdateError::Artifact(format!(
@@ -258,14 +289,29 @@ impl Updater {
         }
         std::fs::create_dir_all(staging).map_err(create_failure)?;
         let download = staging.join(&artifact.file);
+        let progress = Arc::clone(&self.progress);
+        let version = manifest.version.clone();
+        let total = artifact.size;
+        let received = move |received| {
+            progress(&Progress::Downloading {
+                version: version.clone(),
+                received,
+                total,
+            });
+        };
+        received(0);
         self.source
             .download(
                 &manifest.version,
                 artifact,
                 &download,
                 self.effects.as_ref(),
+                &received,
             )
             .await?;
+        (self.progress)(&Progress::Verifying {
+            version: manifest.version.clone(),
+        });
         let unpacked = staging.join("unpacked");
         archive::extract(&download, &unpacked)?;
         if let Err(problem) = self.check.check(&unpacked, &manifest.version, &self.target) {

@@ -6,9 +6,10 @@
 //! cards that settle when their results arrive, and the turn commits once
 //! its tool results are in, so a streamed row is drawn once. A user
 //! message commits when the agent starts it, which is when the runtime has
-//! admitted the prompt. An aborted or failed response marks its unfinished
-//! calls failed with the response's error, as Pi's `message_end` handler
-//! does.
+//! admitted the prompt. Explicit skill instructions become action cards in
+//! both live and restored user messages. An aborted or failed response
+//! marks its unfinished calls failed with the response's error, as Pi's
+//! `message_end` handler does.
 //!
 //! A `visualize` call reads as the chart or table its arguments describe,
 //! drawn from them on every update while the model writes them, and again
@@ -59,6 +60,7 @@ use serde_json::Value;
 
 mod calls;
 mod replay;
+mod skills;
 #[cfg(test)]
 mod tests;
 mod visual;
@@ -326,7 +328,7 @@ impl Projector {
                 let row = match notice_row(message, &self.labels) {
                     Some(row) => row,
                     None => match message.as_user() {
-                        Some(user) => Row::User(user_text(&user.content)),
+                        Some(user) => user_row(&user.content),
                         None => return Vec::new(),
                     },
                 };
@@ -770,9 +772,20 @@ fn streaming_phase(assistant: &AssistantMessage) -> &'static str {
     }
 }
 
-/// A user message as its row shows it: its text, and how many images went
-/// with it.
-fn user_text(content: &UserContent) -> String {
+fn user_row(content: &UserContent) -> Row {
+    let (text, images) = user_content(content);
+    if let Some((skills, prompt)) = skills::split_invocations(&text) {
+        Row::SkillPrompt {
+            prompt: prompt.to_owned(),
+            skills,
+            images,
+        }
+    } else {
+        Row::User(text_with_images(text, images))
+    }
+}
+
+fn user_content(content: &UserContent) -> (String, usize) {
     let text = bake_ai::utils::text::user_content_text(content, "");
     let images = match content {
         UserContent::Blocks(blocks) => blocks
@@ -781,6 +794,15 @@ fn user_text(content: &UserContent) -> String {
             .count(),
         UserContent::Text(_) => 0,
     };
+    (text, images)
+}
+
+fn user_text(content: &UserContent) -> String {
+    let (text, images) = user_content(content);
+    text_with_images(text, images)
+}
+
+fn text_with_images(text: String, images: usize) -> String {
     match images {
         0 => text,
         1 => format!("{text} (+1 image)"),

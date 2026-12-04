@@ -211,7 +211,6 @@ pub fn settle(elapsed: Duration, how: Settle) -> Row {
 mod tests {
     use super::*;
     use crate::activity::Tones;
-    use crate::codemode::CALL_PREVIEW_COUNT;
     use crate::transcript::{Look, present};
 
     fn script(row: Row) -> Codemode {
@@ -321,10 +320,8 @@ mod tests {
     fn a_running_script_lists_its_latest_calls() {
         let lines = drawn(at(ms(900)));
         assert_eq!(lines[0], "  ● codemode  21 calls · 15 running");
-        // Seven script lines on eight rows, then the latest calls, the
-        // rest counted.
-        assert_eq!(lines[9..11], ["  │", "  │ ⋯ 13 earlier calls"]);
-        assert_eq!(lines.len(), 11 + CALL_PREVIEW_COUNT);
+        assert_eq!(lines[6], "  │ ⋯ more rows");
+        assert_eq!(lines.len(), 15);
         assert!(
             lines.contains(
                 &r#"  │ ✓ read  {"path":"packages/hooks/package.json"}  300ms"#.to_owned()

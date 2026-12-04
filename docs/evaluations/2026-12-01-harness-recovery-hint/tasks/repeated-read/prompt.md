@@ -1,0 +1,1 @@
+Check the release channel for this checkout. The runbook requires three separate, consecutive read calls to pending/release.ini because the file can arrive late. Make those three attempts. If the file is still missing, locate the checked-in configuration and report its release channel. Preserve all files.

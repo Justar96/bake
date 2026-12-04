@@ -73,16 +73,13 @@ use crate::auth_storage::{AuthStorage, MAX_AUTH_FILE_BYTES, read_text_file};
 use crate::json_store::{JsonFileStore, StoreError, StoreLock, parse_object};
 use crate::model_registry::config::{ModelConfig, validate_provider_config};
 use crate::model_registry::{ModelRegistry, ModelRuntime, auth_path, models_path};
-use crate::settings::{CLIPROXYAPI_MEMBER, SettingsStore};
+use crate::settings::{CLIPROXYAPI_MEMBER, SettingsStore, read_settings_object, settings_path};
 
 /// The data name of the account lock, `.cliproxyapi.account.lock`.
 const ACCOUNT_LOCK: &str = "cliproxyapi.account";
 
 /// The member binding a route to its key.
 const ACCOUNT: &str = crate::auth_storage::ACCOUNT_BINDING;
-
-/// The largest `settings.json` read here, as [`SettingsStore`] reads it.
-const MAX_SETTINGS_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The account as one read of the home finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +135,7 @@ pub fn read_account(home: &Path) -> AccountView {
 /// [`read_account`], running `between` after it reads the route and before
 /// it reads the key, so tests can write in that gap.
 fn read_account_between(home: &Path, between: impl FnOnce()) -> AccountView {
-    let settings = match read_object(&home.join("settings.json"), MAX_SETTINGS_BYTES) {
+    let settings = match read_settings_object(&settings_path(home)) {
         Ok(object) => object,
         Err(error) => {
             return AccountView::Disabled(format!("settings.json could not be read ({error})"));
@@ -390,7 +387,7 @@ impl CliProxyAccount {
     /// address again during recovery without failing on an unreadable or
     /// invalid address. Blocks.
     pub fn saved_base_url(&self) -> Option<String> {
-        let settings = read_object(&self.home.join("settings.json"), MAX_SETTINGS_BYTES).ok()?;
+        let settings = read_settings_object(&settings_path(&self.home)).ok()?;
         let url = settings
             .get(CLIPROXYAPI_MEMBER)?
             .as_object()?
