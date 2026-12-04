@@ -1548,8 +1548,11 @@ fn the_session_summary_reads_in_plain_words() {
     };
     let hour = 3_600_000;
     let now = 100 * 24 * hour;
-    assert_eq!(session_summary(&[], now, false), "new");
-    assert_eq!(session_summary(&[], now, true), "new \u{b7} not saved");
+    assert_eq!(session_summary(&[], now, false), "new session");
+    assert_eq!(
+        session_summary(&[], now, true),
+        "new session \u{b7} not saved"
+    );
     assert_eq!(
         session_summary(&[user(now - 30_000)], now, false),
         "resumed \u{b7} 1 prompt \u{b7} just now"
