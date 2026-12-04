@@ -647,6 +647,23 @@ mod tests {
         assert_eq!(p.observe(&RuntimeUpdate::Live(vec![]), None), (None, None));
     }
 
+    // Bake: a question the model asked is a decision the agent needs, so
+    // Herdr is told the session is blocked, without the question's text.
+    #[test]
+    fn a_question_reports_blocked_until_answered() {
+        let mut projection = Projection::default();
+        let p = &mut projection;
+        reported(p, &turn());
+        assert_eq!(
+            reported(p, &RuntimeUpdate::Asking(true)),
+            Some(("blocked", Some("question needs your answer".into())))
+        );
+        assert_eq!(
+            reported(p, &RuntimeUpdate::Asking(false)),
+            Some(("working", None))
+        );
+    }
+
     #[test]
     fn a_message_never_starts_like_an_option() {
         let mut projection = Projection::default();

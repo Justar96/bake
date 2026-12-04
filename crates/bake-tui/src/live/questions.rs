@@ -83,8 +83,12 @@ impl Desk {
         if let Some(previous) = asking.take() {
             previous.task.abort();
             (self.send)(RuntimeUpdate::Dialog(None));
+            if front.is_none() {
+                (self.send)(RuntimeUpdate::Asking(false));
+            }
         }
         let Some(front) = front else { return };
+        (self.send)(RuntimeUpdate::Asking(true));
         let (answers, inbox) = mpsc::unbounded_channel();
         let generation = front.generation;
         let task = self.runtime.spawn(ask(
@@ -463,6 +467,51 @@ mod tests {
         };
         assert_eq!(second.progress, Some((2, 2)));
         assert!(!second.multi_select);
+    }
+
+    // Bake: the desk says when a question starts waiting, before its first
+    // dialog, and when the request leaves the queue, after its last.
+    #[tokio::test]
+    async fn the_desk_marks_when_a_question_waits_and_when_it_ends() {
+        let broker = QuestionBroker::new();
+        let (updates, mut seen) = mpsc::unbounded_channel();
+        let send: Send = Arc::new(move |update| updates.send(update).is_ok());
+        let desk = Desk::connect(
+            &broker,
+            send,
+            Arc::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let asking = tokio::spawn({
+            let broker = broker.clone();
+            let questions = vec![question(&["a", "b"], false)];
+            async move { broker.ask("c1", None, questions, None).await }
+        });
+        let mut marks = Vec::new();
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(update) = seen.recv().await {
+                match update {
+                    RuntimeUpdate::Asking(waiting) => {
+                        marks.push(if waiting { "asking" } else { "answered" });
+                        if !waiting {
+                            break;
+                        }
+                    }
+                    RuntimeUpdate::Dialog(Some(request)) => {
+                        marks.push("dialog");
+                        desk.answer(request.id, &answer_values(&["b"], false)(&request.kind));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        wait.await.expect("the desk ends the question");
+        assert_eq!(marks, ["asking", "dialog", "answered"]);
+        assert_eq!(
+            asking.await.unwrap().unwrap(),
+            QuestionAnswer::Answered(vec![vec!["b".into()]])
+        );
     }
 
     #[tokio::test]

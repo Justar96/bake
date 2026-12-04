@@ -1470,6 +1470,8 @@ fn runtime(state: &mut State, update: RuntimeUpdate) {
             }
             state.approvals = approvals;
         }
+        // The question's own dialog is what the view shows.
+        RuntimeUpdate::Asking(_) => {}
         RuntimeUpdate::Dialog(request) => {
             state.handoff_due = true;
             state.handoff = None;

@@ -1,17 +1,17 @@
 //! The session's lifecycle as status integrations report it: `working`
-//! while a turn runs, `blocked` while an approval request waits for a
-//! person, and `idle` otherwise, with one line saying what it waits for or
+//! while a turn runs, `blocked` while an approval request or a question
+//! the model asked waits for a person, and `idle` otherwise, with one line saying what it waits for or
 //! does. Herdr ([`crate::herdr`]) and the terminal's own indicators
 //! ([`crate::indicators`]) follow the runtime's updates through it, so they
 //! agree with each other and with the view.
 //!
-//! Dialogs do not block: every one answers a command the person ran, so
-//! they are already looking at it, and Herdr's guide reserves `blocked` for
+//! Dialogs a command opens do not block: they answer a command the person
+//! ran, so they are already looking at it, and Herdr's guide reserves `blocked` for
 //! the agent needing a decision, as its Pi integration reports it.
 //!
 //! The line carries only what Bake itself names: the bar's phase and the
-//! tool an approval is for. Prompts, answers, and tool arguments never
-//! reach it.
+//! tool an approval is for. Prompts, questions, answers, and tool arguments
+//! never reach it.
 
 use bake_tui_view::runtime::RuntimeUpdate;
 
@@ -38,12 +38,26 @@ impl Activity {
     }
 }
 
+/// What a blocked session waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// An approval request for a tool.
+    Approval,
+    /// A question the model asked.
+    Question,
+}
+
+/// The line a session waiting on a question reports.
+pub(crate) const QUESTION_WAITS: &str = "question needs your answer";
+
 /// The lifecycle the runtime's updates describe.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Lifecycle {
     running: bool,
     /// The tool of the approval request the view displays.
     approval: Option<String>,
+    /// A question the model asked waits for an answer.
+    asking: bool,
     /// What the running turn is doing, as the bar says it.
     phase: Option<String>,
 }
@@ -65,6 +79,7 @@ impl Lifecycle {
             RuntimeUpdate::Approvals(queue) => {
                 self.approval = queue.first().map(|approval| approval.tool.clone());
             }
+            RuntimeUpdate::Asking(asking) => self.asking = *asking,
             RuntimeUpdate::Replaced(_) => *self = Self::default(),
             _ => return false,
         }
@@ -77,9 +92,9 @@ impl Lifecycle {
     }
 
     /// A decision waits before work resumes: a displayed approval request
-    /// blocks even a running turn.
+    /// or a question blocks even a running turn.
     pub(crate) fn activity(&self) -> Activity {
-        if self.approval.is_some() {
+        if self.waiting().is_some() {
             Activity::Blocked
         } else if self.running {
             Activity::Working
@@ -88,13 +103,28 @@ impl Lifecycle {
         }
     }
 
+    /// What the session waits for, if anything: an approval request,
+    /// which takes the keyboard first, before a question.
+    pub(crate) fn waiting(&self) -> Option<Wait> {
+        if self.approval.is_some() {
+            Some(Wait::Approval)
+        } else if self.asking {
+            Some(Wait::Question)
+        } else {
+            None
+        }
+    }
+
     /// One line on what a blocked session waits for or what a working one
     /// does; `None` when idle or when a turn has not said yet.
     pub(crate) fn detail(&self) -> Option<String> {
-        let line = match self.activity() {
-            Activity::Blocked => format!("{} needs approval", self.approval.as_deref()?),
-            Activity::Working => self.phase.clone()?,
-            Activity::Idle => return None,
+        let line = match self.waiting() {
+            Some(Wait::Approval) => format!("{} needs approval", self.approval.as_deref()?),
+            Some(Wait::Question) => QUESTION_WAITS.to_owned(),
+            None => match self.activity() {
+                Activity::Working => self.phase.clone()?,
+                _ => return None,
+            },
         };
         Some(one_line(&line, LINE)).filter(|line| !line.is_empty())
     }
@@ -171,6 +201,32 @@ mod tests {
         assert_eq!(lifecycle.activity(), Activity::Idle);
         assert_eq!(lifecycle.detail(), None);
         assert!(!lifecycle.observe(&RuntimeUpdate::Live(vec![])));
+    }
+
+    // Bake: a question the model asked blocks like an approval, says only
+    // that it waits for an answer, and gives way to an approval request,
+    // which takes the keyboard first.
+    #[test]
+    fn a_question_blocks_until_answered_and_an_approval_comes_first() {
+        let mut lifecycle = Lifecycle::default();
+        lifecycle.observe(&RuntimeUpdate::TurnStarted { seed: "s".into() });
+        lifecycle.observe(&RuntimeUpdate::Phase("running ask_user".into()));
+        assert!(lifecycle.observe(&RuntimeUpdate::Asking(true)));
+        assert_eq!(lifecycle.activity(), Activity::Blocked);
+        assert_eq!(lifecycle.waiting(), Some(Wait::Question));
+        assert_eq!(lifecycle.detail().as_deref(), Some(QUESTION_WAITS));
+        lifecycle.observe(&RuntimeUpdate::Approvals(vec![approval("bash")]));
+        assert_eq!(lifecycle.waiting(), Some(Wait::Approval));
+        assert_eq!(lifecycle.detail().as_deref(), Some("bash needs approval"));
+        lifecycle.observe(&RuntimeUpdate::Approvals(vec![]));
+        assert_eq!(lifecycle.waiting(), Some(Wait::Question));
+        lifecycle.observe(&RuntimeUpdate::Asking(false));
+        assert_eq!(lifecycle.activity(), Activity::Working);
+        assert_eq!(lifecycle.detail().as_deref(), Some("running ask_user"));
+        // A replaced session forgets the question.
+        lifecycle.observe(&RuntimeUpdate::Asking(true));
+        lifecycle.observe(&RuntimeUpdate::Replaced(vec![]));
+        assert_eq!(lifecycle.waiting(), None);
     }
 
     #[test]

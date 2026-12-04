@@ -228,6 +228,12 @@ pub enum RuntimeUpdate {
     /// the one displayed. Sent whenever the list changes; an empty list
     /// gives the keyboard back to the composer.
     Approvals(Vec<Approval>),
+    /// A question the model asked (`ask_user`) waits for the person's
+    /// answer (`true`), or no longer does (`false`). The question itself
+    /// shows as a [`RuntimeUpdate::Dialog`]; this tells status
+    /// integrations the session is blocked on the person, which a dialog a
+    /// command opened never is.
+    Asking(bool),
     /// The session was replaced, as `/new`, `/resume`, and `/fork` replace
     /// it, or its leaf moved, as `/tree` moves it: the
     /// transcript starts over with these rows, which the new session's
