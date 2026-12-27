@@ -4,6 +4,8 @@ Notable changes to Bake. `bake` compiles this file in, and `/changelog` shows it
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-27
+
 Bake 0.4.14 adds stateless MCP `2026-07-28`, `codemode` MCP exposure, `/mcp`, and provider, code mode, tool, compaction, and `/tree` fixes from Pi v1.12.0.
 
 - **Provider protocol, retry, and overflow fixes from Pi v1.12.0.** Malformed final tool-call JSON now fails validation with the raw arguments text (`argumentsError`) instead of silently running with `{}`; transient retry and context-overflow classifiers cover Cloudflare 525, socket resets, Anthropic `api_error` / `schema_enforcement_failed`, OpenRouter `native_finish_reason` / malformed empty stops, body-limit overflows, and word-bounded `request_too_large`; OpenAI-compatible endpoints default to the `system` role outside OpenAI, omit `"tools": []` unless `requiresToolsWithToolHistory` is set, honor `requiresNonNullAssistantContent` and `promptCacheKeyMode`, preserve `reasoning_details` signature deltas and distinct indices, and replay `status: "completed"` + `session-id` on Responses; Anthropic non-strict schemas keep root `additionalProperties` and `$schema`, and strict mode rejects typeless nodes cleanly; switching models drops foreign thinking blocks; `models.json` `modelOverrides` headers apply last; and failed `!command` auth lookups are no longer cached for the process lifetime.
