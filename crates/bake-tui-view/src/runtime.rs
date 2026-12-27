@@ -13,7 +13,7 @@ use crate::dialog::DialogRequest;
 use crate::jobs::BackgroundJob;
 use crate::paste::Image;
 use crate::state::Outcome;
-use crate::status::{AutoCompact, CacheReading, Callsign, ContextUsage, TokenTotals};
+use crate::status::{Access, AutoCompact, CacheReading, Callsign, ContextUsage, TokenTotals};
 use crate::transcript::Row;
 
 /// A prompt the user sent, and how it reaches the agent: chosen from the
@@ -58,14 +58,17 @@ impl From<Submission> for Prompt {
 }
 
 /// What the status line reports about the session: its model as
-/// `provider/id`, its thinking level, and how much of the model's context
-/// the last response used; the token totals and prompt cache, when the
-/// user turned them on; and its display name, which the terminal's title
-/// shows rather than the status line. `None` leaves a field out.
+/// `provider/id`, its thinking level, what its tools may do, and how much of
+/// the model's context the last response used; the token totals and prompt
+/// cache, when the user turned them on; and its display name, which the
+/// terminal's title shows rather than the status line. `None` leaves a field
+/// out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionStatus {
     pub model: Option<String>,
     pub thinking: Option<String>,
+    /// The standing sandbox mode, which a permission switch changes.
+    pub access: Option<Access>,
     pub context: Option<ContextUsage>,
     pub tokens: Option<TokenTotals>,
     pub cache: Option<CacheReading>,
@@ -172,10 +175,13 @@ pub struct DynamicCommand {
 /// One change the runtime reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeUpdate {
+    /// The startup check found this newer release: the status line names it
+    /// for the rest of the session.
+    UpdateAvailable(String),
     /// A turn started. The seed fixes the activity's word for the whole turn.
     TurnStarted { seed: String },
     /// What the running turn is doing now, such as `thinking` or
-    /// `running cargo test`, for the activity row.
+    /// `running cargo test`, for the activity line.
     Phase(String),
     /// History compaction started: the activity names it in the compaction blue,
     /// with its own clock, and the composer says Esc cancels it. With

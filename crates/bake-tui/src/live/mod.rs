@@ -85,7 +85,9 @@ use bake_tui_view::dialog::DialogAnswer;
 use bake_tui_view::paste::Image;
 use bake_tui_view::runtime::{RuntimeUpdate, SessionStatus};
 use bake_tui_view::state::Outcome;
-use bake_tui_view::status::{AutoCompact, CacheReading, Callsign, ContextUsage, TokenTotals};
+use bake_tui_view::status::{
+    Access, AutoCompact, CacheReading, Callsign, ContextUsage, TokenTotals,
+};
 use bake_tui_view::transcript::{Banner, Notice, Pill, Row, TagTone};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -115,7 +117,8 @@ pub struct LiveSession {
     /// the model fell back.
     pub notes: Vec<String>,
     /// Checks for a published update once the driver begins, unless
-    /// `offline`; the notice it returns is committed as a [`Row::Notice`].
+    /// `offline`; the release it finds is committed as a [`Row::Notice`]
+    /// and named on the status line.
     /// Stopping the port aborts it.
     pub update_check: Option<UpdateCheck>,
     /// The broker the session's tools ask for approval, which the view
@@ -153,10 +156,18 @@ impl LiveSession {
     }
 }
 
-/// A startup update check: the notice to show when a newer release is
-/// published, or `None` when there is none or the check failed.
-pub type UpdateCheck =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Notice>> + std::marker::Send>>;
+/// A published release newer than the installed one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailableUpdate {
+    pub latest: String,
+    pub installed: String,
+}
+
+/// A startup update check: the newer release published, or `None` when
+/// there is none or the check failed.
+pub type UpdateCheck = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<AvailableUpdate>> + std::marker::Send>,
+>;
 
 /// How the view draws Mermaid fences: the session's `markdown.mermaid`.
 pub fn mermaid_mode(session: &AgentSession) -> bake_tui_view::mermaid::Mermaid {
@@ -419,6 +430,7 @@ impl LivePort {
             orphans: Arc::default(),
             shells: Vec::new(),
             agents: Vec::new(),
+            runs: agents::Runs::default(),
             commands: Vec::new(),
             crew_version: None,
             crew_watch: None,
@@ -683,6 +695,8 @@ struct Driver {
     shells: Vec<bake_tui_view::jobs::BackgroundJob>,
     /// The subagents last sent to the view.
     agents: Vec<bake_tui_view::agents::Agent>,
+    /// When their runs started and what they do.
+    runs: agents::Runs,
     /// The session's skills and prompt templates last sent to the view.
     commands: Vec<bake_tui_view::runtime::DynamicCommand>,
     /// The spawn host's version the crew panel last showed; `None` for a

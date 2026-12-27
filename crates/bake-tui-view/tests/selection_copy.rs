@@ -120,7 +120,7 @@ fn wrapped_markdown_prose_rejoins_without_spurious_newline_or_gutter_and_keeps_v
     assert_eq!(
         copied.as_deref(),
         Some(
-            "A bold sentence with inline code that wraps cleanly across visual rows.\n\n• bullet item that also wraps across visual rows here"
+            "A bold sentence with inline code that wraps cleanly across visual rows.\n\n- bullet item that also wraps across visual rows here"
         )
     );
 }
@@ -227,6 +227,199 @@ fn raw_escape_and_control_characters_are_never_copied() {
     }
 }
 
+/// A finished call's row.
+fn call(tool: &str, argument: &str, summary: Option<&str>, output: &[&str]) -> Row {
+    Row::Call {
+        tool: tool.into(),
+        argument: argument.into(),
+        fields: Vec::new(),
+        id: None,
+        state: bake_tui_view::transcript::CallState::Done,
+        summary: summary.map(Into::into),
+        output: output.iter().map(|line| (*line).to_owned()).collect(),
+        full_output_path: None,
+    }
+}
+
+/// Selects everything drawn in the transcript, box edges included.
+fn copy_all(app: &mut State, width: u16, height: u16) -> String {
+    let rows = draw(app, width, height);
+    let last = rows
+        .iter()
+        .rposition(|row| row.starts_with('╰') && !row.starts_with("╰──────────────────── "))
+        .unwrap_or(0);
+    // The composer's box is the last one; the card's is before it.
+    let card = rows[..last]
+        .iter()
+        .rposition(|row| row.starts_with('╰'))
+        .expect("a boxed card");
+    drag_copy(app, (0, 0), (width - 3, u16::try_from(card).unwrap())).expect("a copy")
+}
+
+const DRAWN: &[char] = &[
+    '╭', '╮', '╰', '╯', '│', '─', '┼', '▎', '✓', '✗', '●', '⋯', '•', '\u{feff}',
+];
+
+#[test]
+fn a_tool_card_copies_its_text_without_the_box_marks_or_status() {
+    let long =
+        "error: the quick brown fox jumps over the lazy dog and runs far away into the woods";
+    let output = ["\tindented\tcell  ", long, "", "done"];
+    for width in [44u16, 80, 160] {
+        let mut app = state_with_rows(vec![call(
+            "Bash",
+            "cargo test --workspace --locked",
+            Some("exit 0"),
+            &output,
+        )]);
+        let copied = copy_all(&mut app, width, 40);
+        assert_eq!(
+            copied,
+            format!(
+                "Bash: cargo test --workspace --locked\n{}",
+                output.join("\n")
+            ),
+            "width={width}"
+        );
+    }
+}
+
+#[test]
+fn a_line_a_card_cuts_copies_joined_up_to_the_cut() {
+    let line = "word ".repeat(60);
+    let mut app = state_with_rows(vec![call("Bash", "x", None, &[line.trim_end(), "end"])]);
+    let copied = copy_all(&mut app, 60, 30);
+    let lines: Vec<&str> = copied.lines().collect();
+    assert_eq!(lines.len(), 3, "{copied}");
+    assert!(lines[1].ends_with("..."), "{copied}");
+    assert!(
+        line.starts_with(lines[1].trim_end_matches("...")),
+        "{copied}"
+    );
+}
+
+#[test]
+fn a_command_copies_alone_and_a_status_only_when_selected_alone() {
+    let mut app = state_with_rows(vec![call("Bash", "cargo test", Some("exit 0"), &["ok"])]);
+    let rows = draw(&mut app, 80, 24);
+    let (y, x) = find(&rows, "cargo");
+    assert!(
+        rows[usize::from(y)].contains("─ exit 0 ─╮"),
+        "{}",
+        rows[usize::from(y)]
+    );
+    // To the end of the row, over the edge and the status.
+    let command = drag_copy(&mut app, (x, y), (77, y));
+    assert_eq!(command.as_deref(), Some("cargo test"));
+    let (y, x) = find(&rows, "exit 0");
+    let status = drag_copy(&mut app, (x, y), (x + 5, y));
+    assert_eq!(status.as_deref(), Some("exit 0"));
+}
+
+#[test]
+fn a_multi_line_command_copies_with_its_tabs_and_breaks() {
+    let command = "for f in *; do\n\techo \"$f\"\ndone";
+    let mut app = state_with_rows(vec![call("Bash", command, Some("exit 0"), &["a"])]);
+    let rows = draw(&mut app, 60, 24);
+    let (from, x) = find(&rows, "for f");
+    let (to, end) = find(&rows, "done");
+    let copied = drag_copy(&mut app, (x, from), (end + 3, to));
+    assert_eq!(copied.as_deref(), Some(command));
+}
+
+#[test]
+fn written_code_copies_without_numbers_or_change_marks() {
+    let output = ["+fn main() {", "+\tprintln!(\"hi\");", "+", "+}"];
+    for width in [44u16, 120] {
+        let mut app = state_with_rows(vec![call("Write", "src/main.rs", None, &output)]);
+        assert_eq!(
+            copy_all(&mut app, width, 30),
+            "Write: src/main.rs\nfn main() {\n\tprintln!(\"hi\");\n\n}",
+            "width={width}"
+        );
+    }
+}
+
+#[test]
+fn a_diff_copies_its_new_side_and_its_old_side_only_when_selected_alone() {
+    let output = [
+        "@@ -41,3 +41,4 @@",
+        " let fields = split(line);",
+        "-if (quote) fields.push(rest);",
+        "+if (quote) throw new SyntaxError(\"unterminated quote\");",
+        "+log(rest);",
+        " return fields;",
+    ];
+    let new = "let fields = split(line);\nif (quote) throw new SyntaxError(\"unterminated quote\");\nlog(rest);\nreturn fields;";
+    for width in [60u16, 130] {
+        let mut app = state_with_rows(vec![call("Edit", "src/parser.ts", None, &output)]);
+        assert_eq!(
+            copy_all(&mut app, width, 30),
+            format!("Edit: src/parser.ts\n... 40 unmodified lines\n{new}"),
+            "width={width}"
+        );
+        let rows = draw(&mut app, width, 30);
+        let (y, x) = find(&rows, "if (quote) fields");
+        let old = drag_copy(&mut app, (x, y), (x + 28, y));
+        assert_eq!(
+            old.as_deref(),
+            Some("if (quote) fields.push(rest);"),
+            "width={width}"
+        );
+    }
+}
+
+#[test]
+fn a_fold_copies_as_a_plain_count() {
+    let output: Vec<String> = (0..30).map(|n| format!("line {n}")).collect();
+    let output: Vec<&str> = output.iter().map(String::as_str).collect();
+    let mut app = state_with_rows(vec![call("Bash", "seq", Some("exit 0"), &output)]);
+    app.transcript.offer_expand_hint();
+    let copied = copy_all(&mut app, 80, 30);
+    assert!(copied.contains("\n... "), "{copied}");
+    assert!(copied.contains(" more lines\n"), "{copied}");
+    assert!(!copied.contains("Ctrl+O"), "{copied}");
+    assert!(!copied.contains(DRAWN), "{copied}");
+}
+
+#[test]
+fn an_answers_marks_copy_as_plain_text_and_its_own_glyphs_stay() {
+    let answer = "> quoted\n\n- one\n  - two\n- [x] done\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n```sh\nls\n```\n\n---\n\nkeep • and │";
+    let mut app = state_with_rows(vec![Row::Answer(answer.into()), Row::Info("end".into())]);
+    let rows = draw(&mut app, 60, 40);
+    let (y, x) = find(&rows, "keep");
+    let copied = drag_copy(&mut app, (0, 0), (x + 11, y)).unwrap();
+    assert_eq!(
+        copied,
+        "> quoted\n\n- one\n  - two\n[x] done\n\na | b\n--|--\n1 | 2\n\nls\n\n---\n\nkeep • and │"
+    );
+}
+
+#[test]
+fn a_copy_across_prompts_leaves_out_the_rule_between_turns() {
+    let mut app = state_with_rows(vec![Row::Answer("one".into()), Row::User("two".into())]);
+    let rows = draw(&mut app, 60, 24);
+    let (y, x) = find(&rows, "two");
+    let copied = drag_copy(&mut app, (0, 0), (x + 2, y));
+    assert_eq!(copied.as_deref(), Some("one\n\ntwo"));
+}
+
+#[test]
+fn the_sample_session_copies_no_box_drawing() {
+    for width in [50u16, 90, 150] {
+        let rows = bake_tui_view::transcript::sample_session()
+            .into_iter()
+            .filter(|row| matches!(row, Row::Call { .. } | Row::Codemode(_)))
+            .collect();
+        let mut app = state_with_rows(rows);
+        let drawn = draw(&mut app, width, 250);
+        let end = drawn.iter().rposition(|row| row.starts_with('╭')).unwrap();
+        let copied = drag_copy(&mut app, (0, 0), (width - 3, end as u16 - 1)).unwrap();
+        let weird: Vec<&str> = copied.lines().filter(|l| l.contains(DRAWN)).collect();
+        assert!(weird.is_empty(), "width={width}: {weird:#?}");
+    }
+}
+
 fn source_atom() -> impl Strategy<Value = &'static str> {
     prop_oneof![
         Just("abc"),
@@ -278,5 +471,21 @@ proptest! {
         let (cy_end, _) = find_last(&code_rows, "Z");
         let copied_code = drag_copy(&mut code_app, (0, cy_start), (width - 1, cy_end));
         prop_assert_eq!(copied_code.as_deref(), Some(full.as_str()));
+    }
+
+    #[test]
+    fn a_cards_output_copies_as_written_at_any_width(
+        lines in prop::collection::vec("[a-z\t 漢é]{0,60}", 1..4),
+        width in 30u16..140,
+    ) {
+        let mut output = vec!["START".to_owned()];
+        output.extend(lines);
+        output.push("END".into());
+        let refs: Vec<&str> = output.iter().map(String::as_str).collect();
+        let mut app = state_with_rows(vec![call("Write", "a.txt", None, &refs)]);
+        let copied = copy_all(&mut app, width, 60);
+        // Each line shows at most three rows; a longer one is cut.
+        prop_assume!(!copied.contains("..."));
+        prop_assert_eq!(copied, format!("Write: a.txt\n{}", output.join("\n")));
     }
 }

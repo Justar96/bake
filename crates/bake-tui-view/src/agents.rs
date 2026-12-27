@@ -11,6 +11,8 @@
 //! the change. The words say how the last run ended, then whether the
 //! agent is resident.
 
+use std::time::Duration;
+
 use ratatui_core::style::{Color, Modifier, Style};
 use ratatui_core::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -31,8 +33,13 @@ pub struct Agent {
     pub state: AgentState,
     /// `provider/model`; a preview sample runs on none.
     pub route: Option<String>,
-    /// What its last run said: its closing message, or why it failed.
+    /// What it is doing, while it works; else what its last run said: its
+    /// closing message, or why it failed.
     pub detail: Option<String>,
+    /// How long its current run had gone on when reported, or its last run
+    /// took in all once it ended ([`elapsed`]); `None` for a run the
+    /// runtime did not see start.
+    pub elapsed: Option<Duration>,
     /// Its session file, when it keeps one.
     pub file: Option<String>,
 }
@@ -71,7 +78,18 @@ impl AgentState {
     }
 }
 
-/// How the agent is doing, outcome first: `starting`, `working`,
+/// How long `agent`'s run has gone on at `now`, its report having arrived
+/// at `at`, or how long it took once it ended, where known.
+pub fn elapsed(agent: &Agent, at: Duration, now: Duration) -> Option<Duration> {
+    let ran = agent.elapsed?;
+    Some(if agent.state == AgentState::Working {
+        ran + now.saturating_sub(at)
+    } else {
+        ran
+    })
+}
+
+/// How the agent is doing, outcome first: `starting`, `running`,
 /// `done · idle`, `failed · saved`, `saved`, or `unreadable`.
 pub fn word(state: AgentState) -> String {
     let rest = match state {
@@ -233,6 +251,7 @@ mod tests {
             state,
             route: Some("faux/faux-2".into()),
             detail: None,
+            elapsed: None,
             file: None,
         }
     }
@@ -254,7 +273,7 @@ mod tests {
     fn words_lead_with_the_outcome_then_residence() {
         let cases = [
             (AgentState::Starting, "starting"),
-            (AgentState::Working, "working"),
+            (AgentState::Working, "running"),
             (AgentState::Idle(None), "idle"),
             (AgentState::Idle(Some(Ended::Completed)), "done · idle"),
             (AgentState::Saved(Some(Ended::Failed)), "failed · saved"),

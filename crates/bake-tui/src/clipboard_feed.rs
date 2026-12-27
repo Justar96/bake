@@ -17,6 +17,7 @@ use std::io;
 use std::time::Duration;
 
 use bake_process::{OwnedProcess, ProcessSpec};
+use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 
 use crate::clipboard::Tool;
@@ -24,14 +25,12 @@ use crate::clipboard::Tool;
 /// Upper bound on settling a killed or exited helper after the main deadline.
 const TEARDOWN_GRACE: Duration = Duration::from_millis(500);
 
-/// Encodes `text` as UTF-8, or UTF-16LE with a byte order mark for Windows
-/// `clip` / `clip.exe`.
-fn encode_input(text: &str, utf16: bool) -> Cow<'_, [u8]> {
-    if utf16 {
-        let mut bytes = Vec::with_capacity(2 + text.len() * 2);
-        bytes.extend_from_slice(&[0xff, 0xfe]);
-        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        Cow::Owned(bytes)
+/// `text` as the helper reads it: UTF-8, or Base64 of it for PowerShell.
+/// Neither adds a byte order mark, which would be pasted with the text.
+fn encode_input(text: &str, base64: bool) -> Cow<'_, [u8]> {
+    if base64 {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+        Cow::Owned(encoded.into_bytes())
     } else {
         Cow::Borrowed(text.as_bytes())
     }
@@ -41,11 +40,11 @@ fn encode_input(text: &str, utf16: bool) -> Cow<'_, [u8]> {
 /// covering write, EOF, and exit. Returns `true` only when every byte was
 /// written without error and the helper exited cleanly before `timeout`.
 pub(crate) fn feed(tool: Tool, text: &str, timeout: Duration) -> bool {
-    feed_command(tool.program, tool.args, tool.utf16, text, timeout)
+    feed_command(tool.program, tool.args, tool.base64, text, timeout)
 }
 
-fn feed_command(program: &str, args: &[&str], utf16: bool, text: &str, timeout: Duration) -> bool {
-    let input = encode_input(text, utf16);
+fn feed_command(program: &str, args: &[&str], base64: bool, text: &str, timeout: Duration) -> bool {
+    let input = encode_input(text, base64);
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -128,20 +127,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_input_preserves_utf8_and_utf16le_with_bom() {
-        let sample = "hello é 漢 🦀\nline2";
-        assert_eq!(encode_input(sample, false), sample.as_bytes());
-
-        let utf16 = encode_input(sample, true);
-        assert_eq!(&utf16[..2], &[0xff, 0xfe]);
-        assert_eq!(utf16.len() % 2, 0);
-        let (pairs, rem) = utf16[2..].as_chunks::<2>();
-        assert!(rem.is_empty());
-        let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-        assert_eq!(String::from_utf16(&units).unwrap(), sample);
-
-        assert_eq!(encode_input("", false).as_ref(), b"");
-        assert_eq!(encode_input("", true).as_ref(), &[0xff, 0xfe]);
+    fn encode_input_keeps_the_text_exactly_and_adds_no_byte_order_mark() {
+        for sample in [
+            "hello é 漢 🦀\n\tline2  \n",
+            "漢字",
+            "Bush hid the facts",
+            "",
+        ] {
+            assert_eq!(encode_input(sample, false), sample.as_bytes());
+            let encoded = encode_input(sample, true);
+            assert!(encoded.is_ascii());
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            assert_eq!(decoded, sample.as_bytes());
+        }
     }
 
     #[cfg(unix)]
@@ -198,7 +198,7 @@ mod tests {
                 Tool {
                     program: "sh",
                     args: &["-c", "sleep 30 & exec sleep 30"],
-                    utf16: false,
+                    base64: false,
                 },
                 &payload,
                 Duration::from_millis(200),
@@ -244,7 +244,7 @@ mod tests {
         }
 
         #[test]
-        fn large_unicode_input_delivers_exact_utf8_and_utf16() {
+        fn large_unicode_input_delivers_exact_utf8_and_base64() {
             let dir = TempDir::new("unicode");
             let payload = large_unicode_payload();
 
@@ -261,17 +261,17 @@ mod tests {
             assert_eq!(got_utf8, payload.as_bytes());
             assert_eq!(std::str::from_utf8(&got_utf8).unwrap(), payload);
 
-            let utf16_file = dir.join("out.utf16");
-            let utf16_path = utf16_file.to_str().unwrap();
+            let base64_file = dir.join("out.base64");
+            let base64_path = base64_file.to_str().unwrap();
             assert!(feed_command(
                 "sh",
-                &["-c", r#"cat > "$1""#, "_", utf16_path],
+                &["-c", r#"cat > "$1""#, "_", base64_path],
                 true,
                 &payload,
                 Duration::from_secs(5),
             ));
             assert_eq!(
-                std::fs::read(&utf16_file).unwrap(),
+                std::fs::read(&base64_file).unwrap(),
                 encode_input(&payload, true).as_ref()
             );
         }

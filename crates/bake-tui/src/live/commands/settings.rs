@@ -887,10 +887,9 @@ mod tests {
             .position(|line| line.contains("╭"))
             .unwrap_or_else(|| panic!("{text}"));
         assert_eq!(
-            screen[top..top + 20],
+            screen[top..top + 18],
             [
-                "  ╭──────────────────────────────────────────────────────────────────────────╮",
-                "  │ Settings                                                                 │",
+                "  ╭─ Settings ──────────────────────────────────────────────────────── 2/12 ─╮",
                 "  │ Saved to settings.json; applies now.                                     │",
                 "  │                                                                          │",
                 "  │ Compaction · /compact 4 ──────────────────────────────────────────────── │",
@@ -907,8 +906,7 @@ mod tests {
                 "  │   Token totals      off                                                  │",
                 "  │   ↓ 4 more                                                               │",
                 "  │   Auto-compaction starts past 160k of 200k tokens.                       │",
-                "  │ ↑↓ choose · Enter select · Esc cancel                               2/12 │",
-                "  ╰──────────────────────────────────────────────────────────────────────────╯",
+                "  ╰─ ↑↓ move · Enter select · Esc cancel ────────────────────────────────────╯",
             ],
             "{text}"
         );

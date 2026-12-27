@@ -1,7 +1,8 @@
-//! The activity line under the transcript's newest line: a word for the
-//! turn, its phase, and elapsed time, drawn as text alone. A band of light sweeps across the word in place
-//! of a spinner glyph, so the row says the session is working without a
-//! symbol whose width a terminal could measure differently.
+//! The activity line on the composer box's top edge: a word for the turn, its
+//! phase, and elapsed time, drawn as text alone. A band of light sweeps
+//! across the word in place of a spinner glyph, so the edge says the session
+//! is working without a symbol whose width a terminal could measure
+//! differently.
 //!
 //! Everything here is pure: time arrives as a [`Duration`], and the colour
 //! level is resolved from the environment by the caller.

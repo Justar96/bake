@@ -75,17 +75,19 @@ impl Driver {
         }
     }
 
-    /// Sends the background shells when more than their clocks changed,
-    /// and the subagents when any changed; a replaced session's empty lists
-    /// close what the view showed.
+    /// Sends the background shells and the subagents when more than their
+    /// clocks changed; a replaced session's empty lists close what the view
+    /// showed.
     pub(super) fn publish_background(&mut self) {
         let now = jobs::shells(self.session.jobs(), bake_ai::now_ms());
         if jobs::changed(&self.shells, &now) {
             self.shells = now.clone();
             self.send(RuntimeUpdate::Jobs(now));
         }
-        let agents = agents::agents(self.session.subagents());
-        if agents != self.agents {
+        let agents = self
+            .runs
+            .agents(self.session.subagents(), std::time::Instant::now());
+        if agents::changed(&self.agents, &agents) {
             self.agents = agents.clone();
             self.send(RuntimeUpdate::Agents(agents));
         }
@@ -161,9 +163,19 @@ impl Driver {
         self.send(update);
     }
 
-    /// Sends the status line's model, thinking level, and context use, Pi's
-    /// footer reading ([`AgentSession::context_usage`]), the token totals
-    /// and prompt cache when `statusLine` turns them on
+    /// Sends the status line when the session's access is no longer the one
+    /// it shows: an approval's answer may switch the session to full access
+    /// in the middle of a turn, which no session event reports.
+    pub(super) fn refresh_access(&mut self) {
+        let shown = self.status.as_ref().and_then(|status| status.access);
+        if read_access(&self.session) != shown {
+            self.refresh_status();
+        }
+    }
+
+    /// Sends the status line's model, thinking level, access, and context
+    /// use, Pi's footer reading ([`AgentSession::context_usage`]), the token
+    /// totals and prompt cache when `statusLine` turns them on
     /// ([`AgentSession::usage_totals`]), and the session's name for the
     /// terminal's title.
     pub(super) fn status(&mut self) {
@@ -185,6 +197,17 @@ impl Driver {
     pub(super) fn read_status(&self) -> SessionStatus {
         read_status(&self.session)
     }
+}
+
+/// What `session`'s tools may do now, its standing sandbox mode; `None`
+/// without a standing permission.
+pub(super) fn read_access(session: &AgentSession) -> Option<Access> {
+    use bake_sandbox::SandboxMode;
+    Some(match session.permission()?.standing.sandbox() {
+        SandboxMode::ReadOnly => Access::ReadOnly,
+        SandboxMode::WorkspaceWrite => Access::WorkspaceWrite,
+        SandboxMode::DangerFullAccess => Access::Full,
+    })
 }
 
 /// The status line's readings of `session`, as the driver sends them
@@ -210,6 +233,7 @@ pub(super) fn read_status(session: &AgentSession) -> SessionStatus {
         })
     });
     SessionStatus {
+        access: read_access(session),
         thinking: model
             .as_ref()
             .filter(|model| model.reasoning)

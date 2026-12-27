@@ -1,23 +1,27 @@
 //! The crew panel: the headless agents the session spawned, drawn directly
 //! above the composer while any is reported.
 //!
-//! One header line names the crew, its shared model when all listed agents
-//! run the same one, grouped state counts, how many agents are hidden, and
-//! `Ctrl+X view` at the right when it fits. Each listed agent then takes one
-//! line: its state mark, callsign, model (when listed agents differ), its
+//! One header line, drawn as the tasks' standing row is
+//! ([`crate::tasks`]), names the crew, its shared model when all listed
+//! agents run the same one, its state counts, how many agents are hidden,
+//! and `Ctrl+X` at the right on a terminal wide enough for keys. Each
+//! listed agent then takes one line in the columns the running tasks take
+//! too: its state mark, callsign, model (when listed agents differ), its
 //! current tool and last line or status detail, and its elapsed time.
 //!
-//! Marks match the transcript and tasks list ([`crate::transcript::mark_of`]),
-//! one column wide, with an ASCII fallback under the classic frame:
+//! States, their words, and their marks are the tasks'
+//! ([`crate::tasks::mark`]), one column wide, with an ASCII fallback under
+//! the classic frame. An agent resident after a run reads `done`, as a
+//! subagent does:
 //!
-//! | State | Round | Classic |
-//! |---|---|---|
-//! | starting / working | `●` | `*` |
-//! | asking | `?` | `?` |
-//! | failed | `✗` | `x` |
-//! | queued | `○` | `~` |
-//! | idle | `✓` | `+` |
-//! | exited | `-` | `-` |
+//! | State | Counted as | Round | Classic |
+//! |---|---|---|---|
+//! | starting / working | `running` | `●` | `*` |
+//! | asking | `asking` | `?` | `?` |
+//! | failed | `failed` | `✗` | `x` |
+//! | queued | `queued` | `◌` | `~` |
+//! | idle | `done` | `✓` | `+` |
+//! | exited | `stopped` | `⊘` | `/` |
 //!
 //! While an agent works its callsign shimmers; without motion
 //! ([`Tones::moves`], off under `NO_COLOR`) nothing shimmers and nothing is
@@ -35,22 +39,16 @@ use ratatui_core::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::activity::{self, Hue, Tones};
+use crate::agents::{self, AgentState, Ended};
 use crate::copy;
-use crate::render::{fit, pad_start};
-use crate::tasks;
-use crate::transcript::{self, CallState, Look};
+use crate::mode::HINT_MIN_COLUMNS;
+use crate::tasks::{self, Header, MARGIN, Panel, Phase, cut, fg};
+use crate::transcript::{self, Look};
 
-/// Agents listed at most; more are counted on the header.
-pub const MAX_ROWS: usize = 3;
+pub use crate::tasks::MAX_ROWS;
 
-const MARGIN: usize = 2;
-const LEAD: usize = 4;
-const GAP: usize = 2;
-const NAME_MAX: usize = 16;
+/// The most cells of the shared model on the header.
 const MODEL_MAX: usize = 24;
-const MODEL_DETAIL_MIN: usize = 20;
-const DETAIL_MIN: usize = 6;
-const HINT: &str = "Ctrl+X view";
 
 /// Where an agent is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,8 +58,10 @@ pub enum CrewState {
     Starting,
     Working,
     Asking,
+    /// Resident after a run; it waits for a message.
     Idle,
     Failed(String),
+    /// Stopped, or its process ended.
     Exited(Option<String>),
 }
 
@@ -70,8 +70,20 @@ impl CrewState {
         matches!(self, Self::Working)
     }
 
+    /// How it is doing, in the tasks' terms.
+    fn phase(&self) -> Phase {
+        match self {
+            Self::Queued => Phase::Queued,
+            Self::Starting | Self::Working => Phase::Running,
+            Self::Asking => Phase::Asking,
+            Self::Idle => Phase::Done,
+            Self::Failed(_) => Phase::Failed,
+            Self::Exited(_) => Phase::Stopped,
+        }
+    }
+
     fn is_quiet(&self) -> bool {
-        matches!(self, Self::Idle | Self::Exited(_))
+        self.phase().at_rest()
     }
 
     /// Busy and attention-needing agents are listed first.
@@ -87,15 +99,12 @@ impl CrewState {
         }
     }
 
-    fn word(&self) -> &'static str {
+    /// Its state in words, as a subagent's ledger says it.
+    fn word(&self) -> String {
         match self {
-            Self::Queued => "queued",
-            Self::Starting => "starting",
-            Self::Working => "working",
-            Self::Asking => "asking",
-            Self::Idle => "idle",
-            Self::Failed(_) => "failed",
-            Self::Exited(_) => "exited",
+            Self::Starting => agents::word(AgentState::Starting),
+            Self::Idle => agents::word(AgentState::Idle(Some(Ended::Completed))),
+            state => tasks::phase_word(state.phase()).to_owned(),
         }
     }
 }
@@ -144,48 +153,8 @@ fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-/// `colour` as a foreground, or none under `NO_COLOR`.
-fn fg(colour: Color, tones: Tones) -> Style {
-    match tones {
-        Tones::None => Style::new(),
-        _ => Style::new().fg(colour),
-    }
-}
-
 fn mark(state: &CrewState, look: Look) -> Span<'static> {
-    let lit = Look { lit: true, ..look };
-    let (glyph, style) = match state {
-        CrewState::Starting | CrewState::Working => transcript::mark_of(CallState::Running, lit),
-        CrewState::Asking => (
-            "?",
-            fg(Color::Magenta, look.tones).add_modifier(Modifier::BOLD),
-        ),
-        CrewState::Failed(_) => transcript::mark_of(CallState::Failed, lit),
-        CrewState::Queued => (
-            if look.classic { "~" } else { "○" },
-            fg(Color::Cyan, look.tones),
-        ),
-        CrewState::Idle => transcript::mark_of(CallState::Done, lit),
-        CrewState::Exited(_) => ("-", dim()),
-    };
-    Span::styled(glyph, style)
-}
-
-/// `text` cut to `cells`, its ellipsis right after the last cell kept that
-/// is not a space.
-fn cut(text: &str, cells: usize) -> String {
-    let cut = fit(text, cells);
-    match cut.strip_suffix('…') {
-        Some(kept) if kept.ends_with(' ') => format!("{}…", kept.trim_end()),
-        _ => cut,
-    }
-}
-
-/// `text` cut to `cells` and padded with spaces on the right.
-fn padded(text: &str, cells: usize) -> String {
-    let cut = cut(text, cells);
-    let fill = cells.saturating_sub(cut.width());
-    format!("{cut}{}", " ".repeat(fill))
+    tasks::mark(state.phase(), Look { lit: true, ..look })
 }
 
 /// The model id without its provider prefix, sanitized to one line.
@@ -285,48 +254,8 @@ fn ordered(crew: &[CrewMember]) -> Vec<&CrewMember> {
     sorted
 }
 
-struct HeaderCount {
-    text: String,
-    style: Style,
-    quiet: bool,
-}
-
-fn header_counts(crew: &[CrewMember], look: Look) -> Vec<HeaderCount> {
-    let mut active = 0usize;
-    let mut asking = 0usize;
-    let mut failed = 0usize;
-    let mut queued = 0usize;
-    let mut done = 0usize;
-    for member in crew {
-        match member.state {
-            CrewState::Starting | CrewState::Working => active += 1,
-            CrewState::Asking => asking += 1,
-            CrewState::Failed(_) => failed += 1,
-            CrewState::Queued => queued += 1,
-            CrewState::Idle | CrewState::Exited(_) => done += 1,
-        }
-    }
-    let entries = [
-        (active, "active", Style::new(), false),
-        (asking, "asking", fg(Color::Magenta, look.tones), false),
-        (failed, "failed", transcript::red(look), false),
-        (queued, "queued", dim(), true),
-        (done, "done", dim(), true),
-    ];
-    entries
-        .into_iter()
-        .filter(|(n, ..)| *n > 0)
-        .map(|(n, word, style, quiet)| HeaderCount {
-            text: format!("{n} {word}"),
-            style,
-            quiet,
-        })
-        .collect()
-}
-
-/// The header line at `width`, dropping whole parts when narrow rather than
-/// clipping mid-word: shared model first, then the key hint, then dim counts,
-/// then `+N more`, then remaining counts.
+/// The header line at `width`, as the standing row gives way
+/// ([`tasks::header`]), its tail flush right where the rows' times end.
 fn header_line(
     crew: &[CrewMember],
     shared_model: Option<&str>,
@@ -334,66 +263,23 @@ fn header_line(
     width: usize,
     look: Look,
 ) -> Line<'static> {
-    let end = width.saturating_sub(MARGIN);
-    let quiet = crew.iter().all(|member| member.state.is_quiet());
-    let label_style = if quiet {
-        dim()
-    } else {
-        Style::new().add_modifier(Modifier::BOLD)
-    };
-    let counts = header_counts(crew, look);
-    let model = shared_model.map(|m| cut(m, MODEL_MAX));
-    let more = (hidden > 0).then(|| format!("+{hidden} more"));
-    let loud = counts.iter().filter(|c| !c.quiet).count();
-
-    let mut levels: Vec<(bool, bool, bool, usize)> = Vec::new();
-    let has_model = model.is_some();
-    let has_more = more.is_some();
-    let total = counts.len();
-    if has_model {
-        levels.push((true, true, has_more, total));
-        levels.push((true, false, has_more, total));
+    let words = crew
+        .iter()
+        .map(|member| tasks::phase_word(member.state.phase()));
+    let key = (width >= usize::from(HINT_MIN_COLUMNS)).then_some(copy::CREW_KEY);
+    let mut header = Header::new(copy::CREW, tasks::counts(words, look), key);
+    header.model = shared_model.map(|model| cut(model, MODEL_MAX));
+    header.hidden = hidden;
+    let room = width.saturating_sub(2 * MARGIN);
+    let (left, right) = tasks::header(&header, room, look);
+    let fill = room.saturating_sub(left.width() + right.width());
+    let mut line = Line::from(Span::raw(" ".repeat(MARGIN)));
+    line.extend(left);
+    if right.width() > 0 {
+        line.push_span(Span::raw(" ".repeat(fill)));
+        line.push_span(Span::styled(right.to_string(), dim()));
     }
-    levels.push((false, true, has_more, total));
-    levels.push((false, false, has_more, total));
-    for kept in (loud..total).rev() {
-        levels.push((false, false, has_more, kept));
-    }
-    if has_more {
-        levels.push((false, false, false, loud.min(total)));
-    }
-    for kept in (0..loud.min(total)).rev() {
-        levels.push((false, false, false, kept));
-    }
-
-    for (keep_model, keep_hint, keep_more, kept_counts) in levels {
-        let mut spans = vec![Span::raw("  "), Span::styled("crew", label_style)];
-        if keep_model && let Some(model) = &model {
-            spans.push(Span::styled(format!("{}{model}", copy::STATUS_SEP), dim()));
-        }
-        for (i, count) in counts.iter().take(kept_counts).enumerate() {
-            if i == 0 {
-                spans.push(Span::raw("  "));
-            } else {
-                spans.push(Span::styled(copy::STATUS_SEP, dim()));
-            }
-            spans.push(Span::styled(count.text.clone(), count.style));
-        }
-        if keep_more && let Some(more) = &more {
-            spans.push(Span::styled(format!("  {more}"), dim()));
-        }
-        let used: usize = spans.iter().map(|span| span.content.width()).sum();
-        if keep_hint {
-            if used + GAP + HINT.len() <= end {
-                spans.push(Span::raw(" ".repeat(end - used - HINT.len())));
-                spans.push(Span::styled(HINT, dim()));
-                return Line::from(spans);
-            }
-        } else if used <= end {
-            return Line::from(spans);
-        }
-    }
-    Line::from(vec![Span::raw("  "), Span::styled("crew", label_style)])
+    line
 }
 
 fn fallback_detail(member: &CrewMember) -> String {
@@ -405,7 +291,7 @@ fn fallback_detail(member: &CrewMember) -> String {
         .unwrap_or_else(|| tasks::one_line(&member.task))
 }
 
-fn detail_spans(member: &CrewMember, room: usize, look: Look) -> (Vec<Span<'static>>, usize) {
+fn detail_spans(member: &CrewMember, room: usize, look: Look) -> Vec<Span<'static>> {
     let text = match &member.state {
         CrewState::Failed(reason) => {
             let reason = tasks::one_line(reason);
@@ -433,23 +319,17 @@ fn detail_spans(member: &CrewMember, room: usize, look: Look) -> (Vec<Span<'stat
             .filter(|tool| !tool.is_empty())
     {
         if text.is_empty() {
-            let shown = cut(&tool, room);
-            let width = shown.width();
-            return (vec![Span::styled(shown, dim())], width);
+            return vec![Span::styled(cut(&tool, room), dim())];
         }
         let sep = copy::STATUS_SEP;
         let prefix_w = tool.width() + sep.width();
         if prefix_w + 4 <= room {
-            let body = cut(&text, room - prefix_w);
-            let width = prefix_w + body.width();
-            return (
-                vec![Span::styled(format!("{tool}{sep}"), dim()), Span::raw(body)],
-                width,
-            );
+            return vec![
+                Span::styled(format!("{tool}{sep}"), dim()),
+                Span::raw(cut(&text, room - prefix_w)),
+            ];
         }
-        let shown = cut(&tool, room);
-        let width = shown.width();
-        return (vec![Span::styled(shown, dim())], width);
+        return vec![Span::styled(cut(&tool, room), dim())];
     }
     let style = match member.state {
         CrewState::Failed(_) => transcript::red(look),
@@ -457,26 +337,29 @@ fn detail_spans(member: &CrewMember, room: usize, look: Look) -> (Vec<Span<'stat
         CrewState::Working | CrewState::Starting => Style::new(),
         CrewState::Queued | CrewState::Idle | CrewState::Exited(_) => dim(),
     };
-    let shown = cut(&text, room);
-    let width = shown.width();
-    (vec![Span::styled(shown, style)], width)
+    vec![Span::styled(cut(&text, room), style)]
 }
 
-/// The panel's lines at `width`, `elapsed` after the rows were reported.
+/// The panel's lines at `width` in at most `rows` rows, `elapsed` after the
+/// agents were reported. An agent short of a row is counted on the header.
 pub fn lines(
     crew: &[CrewMember],
     width: usize,
+    rows: usize,
     now: Duration,
     elapsed: Duration,
     look: Look,
 ) -> Vec<Line<'static>> {
-    if crew.is_empty() || width < 12 {
+    if crew.is_empty() || width < tasks::MIN_COLUMNS || rows == 0 {
         return Vec::new();
     }
-    let count = listed_count(crew);
-    let shown: Vec<&CrewMember> = ordered(crew).into_iter().take(count).collect();
-    let hidden = if count > 0 {
-        crew.len().saturating_sub(count)
+    let wanted = listed_count(crew);
+    let shown: Vec<&CrewMember> = ordered(crew)
+        .into_iter()
+        .take(wanted.min(rows - 1))
+        .collect();
+    let hidden = if wanted > 0 {
+        crew.len() - shown.len()
     } else {
         0
     };
@@ -502,111 +385,37 @@ pub fn lines(
         width,
         look,
     )];
-    if shown.is_empty() {
-        return out;
-    }
-
-    let end = width.saturating_sub(MARGIN);
     let names: Vec<String> = shown
         .iter()
         .map(|member| tasks::one_line(&member.name))
         .collect();
-    let ages: Vec<String> = shown
+    let ages: Vec<Option<String>> = shown
         .iter()
-        .map(|member| activity::format_elapsed(member.age + elapsed))
+        .map(|member| Some(activity::format_elapsed(member.age + elapsed)))
         .collect();
-    let models: Vec<Option<String>> = if shared_model.is_some() {
-        vec![None; shown.len()]
-    } else {
-        shown
-            .iter()
-            .map(|member| short_model(member.model.as_deref()))
-            .collect()
-    };
-
-    let age_width = ages.iter().map(|age| age.width()).max().unwrap_or(0);
-    let show_age = age_width > 0 && end >= LEAD + 4 + GAP + age_width;
-    let right_used = if show_age { GAP + age_width } else { 0 };
-    let avail = end.saturating_sub(LEAD + right_used);
-
-    let name_full = names
+    let models: Vec<Option<String>> = shown
         .iter()
-        .map(|name| name.width())
-        .max()
-        .unwrap_or(0)
-        .clamp(1, NAME_MAX);
-    let mut name_width = name_full.min(avail);
-    if avail >= 12 {
-        name_width = name_width.min((avail / 2).max(6));
-    }
-    let rest = avail.saturating_sub(name_width);
-    let model_full = models
-        .iter()
-        .flatten()
-        .map(|model| model.width())
-        .max()
-        .unwrap_or(0)
-        .min(MODEL_MAX);
-    let model_width =
-        (model_full > 0 && rest >= GAP + model_full + GAP + MODEL_DETAIL_MIN).then_some(model_full);
-    let after_model = match model_width {
-        Some(mw) => rest.saturating_sub(GAP + mw),
-        None => rest,
-    };
-    let detail_width = (after_model >= GAP + DETAIL_MIN).then(|| after_model - GAP);
-    if detail_width.is_none() && model_width.is_none() {
-        name_width = name_full.min(avail);
-    }
-
+        .map(|member| short_model(member.model.as_deref()).filter(|_| shared_model.is_none()))
+        .collect();
+    let panel = Panel::new(&names, &models, &ages, width);
     for (i, member) in shown.into_iter().enumerate() {
-        let mut spans = vec![Span::raw("  "), mark(&member.state, look), Span::raw(" ")];
-        let name = cut(&names[i], name_width);
-        let name_pad = name_width.saturating_sub(name.width());
-        if member.state == CrewState::Working {
-            spans.extend(activity::shimmer_spans(
-                &name,
-                now,
-                look.tones,
-                Hue::Running,
-                look.tones.moves(),
-            ));
+        let name = cut(&names[i], panel.name);
+        let name = if member.state.moves() {
+            activity::shimmer_spans(&name, now, look.tones, Hue::Running, look.tones.moves())
         } else {
             let style = match member.state {
                 CrewState::Exited(_) => dim(),
                 _ => Style::new().add_modifier(Modifier::BOLD),
             };
-            spans.push(Span::styled(name, style));
-        }
-        if name_pad > 0 {
-            spans.push(Span::raw(" ".repeat(name_pad)));
-        }
-        if let Some(mw) = model_width {
-            spans.push(Span::raw(" ".repeat(GAP)));
-            let text = models[i].as_deref().unwrap_or("");
-            spans.push(Span::styled(padded(text, mw), dim()));
-        }
-        if let Some(dw) = detail_width {
-            spans.push(Span::raw(" ".repeat(GAP)));
-            let (detail, used) = detail_spans(member, dw, look);
-            spans.extend(detail);
-            if show_age {
-                let pad = dw.saturating_sub(used);
-                if pad > 0 {
-                    spans.push(Span::raw(" ".repeat(pad)));
-                }
-            }
-        } else if show_age {
-            let used_so_far = name_width + model_width.map_or(0, |mw| GAP + mw);
-            let pad = avail.saturating_sub(used_so_far);
-            if pad > 0 {
-                spans.push(Span::raw(" ".repeat(pad)));
-            }
-        }
-        if show_age {
-            spans.push(Span::raw(" ".repeat(GAP)));
-            spans.push(Span::styled(pad_start(&ages[i], age_width), dim()));
-        }
-        out.push(Line::from(clip(spans, width)));
+            vec![Span::styled(name, style)]
+        };
+        out.push(panel.row(
+            mark(&member.state, look),
+            name,
+            models[i].as_deref().unwrap_or(""),
+            detail_spans(member, panel.what.unwrap_or(0), look),
+            ages[i].as_deref(),
+        ));
     }
     out
 }
@@ -654,6 +463,7 @@ pub fn next_change(crew: &[CrewMember], now: Duration, tones: Tones) -> Option<D
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::CallState;
 
     fn member(id: u64, name: &str, state: CrewState) -> CrewMember {
         CrewMember {
@@ -673,6 +483,17 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    /// The panel with every row it wants.
+    fn lines(
+        crew: &[CrewMember],
+        width: usize,
+        now: Duration,
+        elapsed: Duration,
+        look: Look,
+    ) -> Vec<Line<'static>> {
+        super::lines(crew, width, usize::from(rows(crew)), now, elapsed, look)
     }
 
     const PLAIN: Look = Look {
@@ -718,9 +539,9 @@ mod tests {
                 .map(|state| mark(state, look).content.into_owned())
                 .collect();
             let expected = if classic {
-                ["*", "?", "x", "~", "+", "-"]
+                ["*", "?", "x", "~", "+", "/"]
             } else {
-                ["●", "?", "✗", "○", "✓", "-"]
+                ["●", "?", "✗", "◌", "✓", "⊘"]
             };
             assert_eq!(glyphs, expected, "classic {classic}");
             for glyph in &glyphs {
@@ -756,7 +577,7 @@ mod tests {
         };
         // Unread, then read but empty.
         let (unread, most) = draw(None, 10, 0);
-        assert_eq!(unread[0], "  ✓ alpha-1  idle · gemini-4-neon-xhigh");
+        assert_eq!(unread[0], "  ✓ alpha-1  done · idle · gemini-4-neon-xhigh");
         assert_eq!(unread[2], "  Reading its session…");
         assert_eq!(most, 0);
         assert_eq!(draw(Some(&[]), 10, 0).0[2], "  Nothing in its session yet.");
@@ -818,7 +639,7 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "  crew  1 active · 1 asking · 1 done           Ctrl+X view",
+                "  Crew  1 running · 1 asking · 1 done               Ctrl+X",
                 "  ? alpha-3  running the tests                      1m 05s",
                 "  ● alpha-2  bash · running the tests               1m 05s",
                 "  ✓ alpha-1  running the tests                      1m 05s",
@@ -856,7 +677,7 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "  crew · gemini-4-neon-xhigh  1 active · 1 asking                  Ctrl+X view",
+                "  Crew · gemini-4-neon-xhigh  1 running · 1 asking                      Ctrl+X",
                 "  ? alpha-2  Should I touch retry?                                          5s",
                 "  ● alpha-1  bash · running the tests                                       5s",
             ]
@@ -874,7 +695,7 @@ mod tests {
         assert_eq!(
             wide,
             [
-                "  crew  1 active · 1 asking · 1 failed                                       Ctrl+X view",
+                "  Crew  1 running · 1 asking · 1 failed                                           Ctrl+X",
                 "  ? alpha-2  gemini-4-neon-xhigh  Should I touch retry?                               5s",
                 "  ● alpha-1  claude-sonnet-4      bash · running the tests                            5s",
                 "  ✗ bravo-1                       refused                                             5s",
@@ -888,7 +709,7 @@ mod tests {
         assert_eq!(
             narrow,
             [
-                "  crew  1 active · 1 asking · 1 failed     Ctrl+X view",
+                "  Crew  1 running · 1 asking · 1 failed",
                 "  ? alpha-2  Should I touch retry?                  5s",
                 "  ● alpha-1  bash · running the tests               5s",
                 "  ✗ bravo-1  refused                                5s",
@@ -911,13 +732,21 @@ mod tests {
 
         let head = |w| text(&lines(&crew, w, Duration::ZERO, Duration::ZERO, PLAIN)[0]);
         assert_eq!(
-            head(60),
-            "  crew  1 active · 1 asking · 1 failed · 1 queued  +1 more"
+            head(80),
+            "  Crew  1 running · 1 asking · 1 failed · 1 queued  +1 more             Ctrl+X"
         );
-        assert_eq!(head(44), "  crew  1 active · 1 asking · 1 failed");
-        assert_eq!(head(30), "  crew  1 active · 1 asking");
-        assert_eq!(head(18), "  crew  1 active");
-        assert_eq!(head(12), "  crew");
+        // Words give way to marks, the hidden count, the label, and then
+        // the counts from the end; the key shows from 60 columns, as the
+        // standing row's does, and the failed count stays to the last.
+        assert_eq!(
+            head(60),
+            "  Crew  ● 1  ? 1  ✗ 1  ◌ 1  +1 more                 Ctrl+X"
+        );
+        assert_eq!(head(59), "  Crew  ● 1  ? 1  ✗ 1  ◌ 1  +1 more");
+        assert_eq!(head(34), "  Crew  ● 1  ? 1  ✗ 1  ◌ 1");
+        assert_eq!(head(24), "  ● 1  ? 1  ✗ 1  ◌ 1");
+        assert_eq!(head(18), "  ● 1  ? 1  ✗ 1");
+        assert_eq!(head(12), "  ● 1  ✗ 1");
 
         // Narrow row drops detail cleanly and stays within 24 columns.
         let at_24: Vec<String> = lines(&crew, 24, Duration::ZERO, Duration::ZERO, PLAIN)
@@ -927,7 +756,7 @@ mod tests {
         assert_eq!(
             at_24,
             [
-                "  crew  1 active",
+                "  ● 1  ? 1  ✗ 1  ◌ 1",
                 "  ? alpha-2         5s",
                 "  ● alpha-1         5s",
                 "  ✗ alpha-3         5s",
@@ -948,7 +777,7 @@ mod tests {
             .collect();
         assert_eq!(
             texts,
-            ["  crew  2 done                                 Ctrl+X view"]
+            ["  Crew  1 done · 1 stopped                          Ctrl+X"]
         );
     }
 
@@ -964,8 +793,8 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "  crew  1 queued · 1 done                      Ctrl+X view",
-                "  ○ alpha-2  write tests                                5s",
+                "  Crew  1 queued · 1 done                           Ctrl+X",
+                "  ◌ alpha-2  write tests                                5s",
                 "  ✓ alpha-1  running the tests                          5s",
             ]
         );
@@ -1042,6 +871,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    // A panel granted fewer rows than it wants counts the agents it leaves
+    // out, so none goes missing without a word.
+    #[test]
+    fn a_short_panel_counts_the_agents_it_leaves_out() {
+        let crew = vec![
+            member(1, "alpha-1", CrewState::Working),
+            member(2, "alpha-2", CrewState::Asking),
+        ];
+        let at = |rows| -> Vec<String> {
+            super::lines(&crew, 59, rows, Duration::ZERO, Duration::ZERO, PLAIN)
+                .iter()
+                .map(text)
+                .collect()
+        };
+        assert_eq!(at(3)[0], "  Crew  1 running · 1 asking");
+        let short = at(2);
+        assert_eq!(short[0], "  Crew  1 running · 1 asking  +1 more");
+        assert!(short[1].starts_with("  ? alpha-2"), "{short:?}");
+        assert_eq!(at(1), ["  Crew  1 running · 1 asking  +2 more"]);
+        assert!(at(0).is_empty());
     }
 
     #[test]

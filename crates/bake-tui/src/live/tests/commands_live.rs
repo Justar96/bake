@@ -557,6 +557,12 @@ fn permission_switches_a_named_preset_or_opens_the_table() {
     h.command_end(2);
     let updates = h.until(|u| matches!(u, RuntimeUpdate::Status(_)));
     assert!(committed(&updates).contains(&Row::Info("preset workspace-write".into())));
+    // The status line names the access in force after the switch.
+    let access = |updates: &[RuntimeUpdate]| match updates.last() {
+        Some(RuntimeUpdate::Status(status)) => status.access,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(access(&updates), Some(Access::WorkspaceWrite));
     assert_eq!(
         (standing.sandbox(), standing.approval(), standing.preset()),
         (
@@ -603,6 +609,7 @@ fn permission_switches_a_named_preset_or_opens_the_table() {
     h.command_end(3);
     let updates = h.until(|u| matches!(u, RuntimeUpdate::Status(_)));
     assert!(committed(&updates).contains(&Row::Info("preset danger-full-access".into())));
+    assert_eq!(access(&updates), Some(Access::Full));
     assert_eq!(standing.sandbox(), SandboxMode::DangerFullAccess);
     // Esc on the list changes nothing and gives the draft back.
     h.submit_id(4, Submission::FollowUp("/permission".into()));

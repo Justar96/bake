@@ -2,8 +2,12 @@
 //! subagents ([`crate::agents`]) and background shells ([`crate::jobs`]), as
 //! one surface under the composer.
 //!
-//! Bake's own design. While the tray is closed, one standing row says what
-//! is in flight ([`standing`]). Ctrl+G, or ↓ past the draft's last row,
+//! Bake's own design. While the tray is closed, a standing row says what is
+//! in flight ([`standing`]): one running task is named on the row itself,
+//! several take a row each under it ([`running_rows`]), and once nothing
+//! runs the task that failed last is named. Its label, counts, marks, and
+//! columns are the crew panel's too ([`crate::crew`]), from the one
+//! [`Header`] and [`Panel`] here. Ctrl+G, or ↓ past the draft's last row,
 //! opens the tray on one list of both kinds in two groups, agents then
 //! shells, with one selection that moves across them ([`list`]); Enter
 //! opens the selected task's own view, an agent's [`crate::agents::ledger`]
@@ -52,11 +56,17 @@ pub enum Group {
     Shells,
 }
 
-/// How a task is doing, as its mark and the standing row's counts say it.
+/// How a task or a spawned agent is doing, as its mark and its header's
+/// counts say it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// At work: an agent starting or working, a shell running or stopping.
     Running,
+    /// A spawned agent waiting for the person's answer.
+    Asking,
+    /// A spawned agent waiting for a slot to start.
+    Queued,
+    /// At rest after a run that completed, resident or not.
     Done,
     /// A run that failed, or a shell that exited with a code other than 0.
     Failed,
@@ -65,6 +75,25 @@ pub enum Phase {
     Resting,
     /// An agent whose session file cannot be read.
     Unreadable,
+}
+
+impl Phase {
+    /// Whether nothing is under way and nothing asks for a look.
+    pub(crate) fn at_rest(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Stopped | Self::Resting | Self::Unreadable
+        )
+    }
+}
+
+/// The view's clock and when each kind of task was last reported on it, so
+/// running times go on from their report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clock {
+    pub now: Duration,
+    pub agents_at: Duration,
+    pub jobs_at: Duration,
 }
 
 fn agent_phase(state: AgentState) -> Phase {
@@ -96,17 +125,26 @@ pub fn phase_of(state: AgentState) -> Phase {
 
 /// The mark for `phase`: a call's running dot (lit, as the caller's
 /// [`Look`] holds it), its done check and failed cross, and a cancelled call's
-/// mark for a stop, each in its call's colour. An agent at rest takes a
-/// dim hollow dot and an unreadable one a red `?`, so every phase keeps its
-/// own shape under `NO_COLOR` and in the classic frame's ASCII.
+/// mark for a stop, each in its call's colour. An asking agent takes a
+/// magenta `?`, a queued one a cyan dotted dot, one at rest a dim hollow
+/// dot, and an unreadable one a red `!`, so every phase keeps its own shape
+/// under `NO_COLOR` and in the classic frame's ASCII.
 pub fn mark(phase: Phase, look: Look) -> Span<'static> {
     let (glyph, style) = match phase {
         Phase::Running => transcript::mark_of(CallState::Running, look),
         Phase::Done => transcript::mark_of(CallState::Done, look),
         Phase::Failed => transcript::mark_of(CallState::Failed, look),
+        Phase::Asking => (
+            "?",
+            fg(Color::Magenta, look.tones).add_modifier(Modifier::BOLD),
+        ),
+        Phase::Queued => (
+            if look.classic { "~" } else { "◌" },
+            fg(Color::Cyan, look.tones),
+        ),
         Phase::Stopped => (look.marks().cancelled, transcript::yellow(look)),
         Phase::Resting => (if look.classic { "o" } else { "○" }, dim()),
-        Phase::Unreadable => ("?", transcript::red(look)),
+        Phase::Unreadable => ("!", transcript::red(look)),
     };
     Span::styled(glyph, style)
 }
@@ -180,8 +218,8 @@ impl<'a> Task<'a> {
     }
 
     /// How it is doing in one word, the same words for both kinds where
-    /// they mean the same: `running`, `exit 0`, `working`, `done`,
-    /// `failed`, `stopped`, `idle`.
+    /// they mean the same: `running`, `exit 0`, `done`, `failed`,
+    /// `stopped`, `idle`.
     fn word(self) -> String {
         match self {
             Self::Shell(job) => jobs::word(&job.state),
@@ -196,13 +234,24 @@ impl<'a> Task<'a> {
         }
     }
 
-    /// How long it has run, where the runtime reports it: a shell's time.
-    /// The runtime reports no time for an agent.
-    fn time(self, at: Duration, now: Duration) -> Option<String> {
-        match self {
-            Self::Shell(job) => Some(activity::format_elapsed(jobs::elapsed(job, at, now))),
-            Self::Agent(_) => None,
+    /// The word the standing row counts it under.
+    fn count_word(self) -> &'static str {
+        match (self.phase(), self) {
+            (Phase::Resting, Self::Agent(agent)) if matches!(agent.state, AgentState::Saved(_)) => {
+                copy::AGENT_SAVED
+            }
+            (phase, _) => phase_word(phase),
         }
+    }
+
+    /// How long it has run, or ran in all once finished, where the runtime
+    /// reports it: a shell's time, and an agent's run it saw start.
+    fn time(self, clock: Clock) -> Option<String> {
+        match self {
+            Self::Shell(job) => Some(jobs::elapsed(job, clock.jobs_at, clock.now)),
+            Self::Agent(agent) => agents::elapsed(agent, clock.agents_at, clock.now),
+        }
+        .map(activity::format_elapsed)
     }
 
     /// The one dim row the list shows under the task while it is
@@ -277,6 +326,18 @@ fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
+fn bold() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
+}
+
+/// `colour` as a foreground, or none under `NO_COLOR`.
+pub(crate) fn fg(colour: Color, tones: Tones) -> Style {
+    match tones {
+        Tones::None => Style::new(),
+        _ => Style::new().fg(colour),
+    }
+}
+
 /// The tray's one accent: cyan, or bold without colour.
 fn accent(tones: Tones) -> Style {
     match tones {
@@ -295,59 +356,62 @@ pub fn label(live: bool) -> &'static str {
     }
 }
 
-/// One count of the standing row: `2 running`, `1 failed`, or compactly
-/// `● 2`, `✗ 1`.
+/// Each phase's word, the same on both headers.
+pub(crate) fn phase_word(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Running => copy::TASK_RUNNING,
+        Phase::Asking => copy::TASK_ASKING,
+        Phase::Queued => copy::TASK_QUEUED,
+        Phase::Done => copy::AGENT_DONE,
+        Phase::Failed => copy::AGENT_FAILED,
+        Phase::Stopped => copy::AGENT_STOPPED,
+        Phase::Resting => copy::AGENT_IDLE,
+        Phase::Unreadable => copy::AGENT_UNREADABLE,
+    }
+}
+
+/// One count of a header: `2 running`, `1 failed`, or compactly `● 2`,
+/// `✗ 1`.
 #[derive(Clone, Debug)]
-struct Count {
+pub(crate) struct Count {
     phase: Phase,
     n: usize,
     word: &'static str,
     style: Style,
-    /// Whether it counts failures, which stay even when other counts give way.
-    failed: bool,
 }
 
-/// The standing row's counts, in the order it shows them: what runs, in
-/// the terminal's foreground; what failed, in red, as the one that asks
-/// for a look; then, dim, what is done, stopped, idle, saved, or
-/// unreadable. Counts of none are left out.
-fn counts(tasks: &[Task], look: Look) -> Vec<Count> {
-    let slots = [
-        (Phase::Running, copy::TASK_RUNNING, Style::new()),
-        (Phase::Failed, copy::AGENT_FAILED, transcript::red(look)),
-        (Phase::Done, copy::AGENT_DONE, dim()),
-        (Phase::Stopped, copy::AGENT_STOPPED, dim()),
-        (Phase::Resting, copy::AGENT_IDLE, dim()),
-        (Phase::Resting, copy::AGENT_SAVED, dim()),
-        (Phase::Unreadable, copy::AGENT_UNREADABLE, dim()),
+/// How many of `words` say each state, in the order a header shows them:
+/// what runs, in the terminal's foreground; who asks, in magenta; what
+/// failed, in red, as the one that asks for a look; then, dim, what is
+/// queued, done, stopped, idle, saved, or unreadable. Counts of none are
+/// left out.
+pub(crate) fn counts(words: impl Iterator<Item = &'static str>, look: Look) -> Vec<Count> {
+    let slot = |phase, style| Count {
+        phase,
+        n: 0,
+        word: phase_word(phase),
+        style,
+    };
+    let mut slots = [
+        slot(Phase::Running, Style::new()),
+        slot(Phase::Asking, fg(Color::Magenta, look.tones)),
+        slot(Phase::Failed, transcript::red(look)),
+        slot(Phase::Queued, dim()),
+        slot(Phase::Done, dim()),
+        slot(Phase::Stopped, dim()),
+        slot(Phase::Resting, dim()),
+        Count {
+            word: copy::AGENT_SAVED,
+            ..slot(Phase::Resting, dim())
+        },
+        slot(Phase::Unreadable, dim()),
     ];
-    let mut tally = [0usize; 7];
-    for task in tasks {
-        let slot = match task.phase() {
-            Phase::Running => 0,
-            Phase::Failed => 1,
-            Phase::Done => 2,
-            Phase::Stopped => 3,
-            Phase::Resting => match task {
-                Task::Agent(agent) if matches!(agent.state, AgentState::Saved(_)) => 5,
-                _ => 4,
-            },
-            Phase::Unreadable => 6,
-        };
-        tally[slot] += 1;
+    for word in words {
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.word == word) {
+            slot.n += 1;
+        }
     }
-    slots
-        .into_iter()
-        .zip(tally)
-        .filter(|(_, n)| *n > 0)
-        .map(|((phase, word, style), n)| Count {
-            phase,
-            n,
-            word,
-            style,
-            failed: phase == Phase::Failed,
-        })
-        .collect()
+    slots.into_iter().filter(|slot| slot.n > 0).collect()
 }
 
 /// Counts merged by [`Phase`] so compact mark counts (`● 2  ✗ 1  ✓ 2`)
@@ -364,88 +428,133 @@ fn mark_counts(counts: &[Count]) -> Vec<Count> {
     merged
 }
 
-/// Fewest cells of the newest task's command, or of an agent's name, the
-/// standing row keeps; with less, they give way whole.
+/// Fewest cells a header keeps of the named task's command or activity, or
+/// of its name; with less, they give way whole.
 const FLEX_MIN: usize = 8;
 
-/// The parts of the standing row a width keeps.
+/// The task a header names after its counts.
+#[derive(Clone, Debug)]
+struct Named {
+    phase: Phase,
+    name: String,
+    what: String,
+    time: Option<String>,
+}
+
+/// A header row, the standing row's or the crew panel's.
+#[derive(Clone, Debug)]
+pub(crate) struct Header<'a> {
+    pub label: &'static str,
+    /// The model every listed agent runs, after the label.
+    pub model: Option<String>,
+    pub counts: Vec<Count>,
+    /// Tasks at work, or agents, that the rows under the header leave out.
+    pub hidden: usize,
+    named: Option<Named>,
+    /// What stands at the right end, such as the key that opens the rest.
+    pub tail: Option<&'a str>,
+}
+
+impl<'a> Header<'a> {
+    /// A header that names no task.
+    pub(crate) fn new(label: &'static str, counts: Vec<Count>, tail: Option<&'a str>) -> Self {
+        Self {
+            label,
+            model: None,
+            counts,
+            hidden: 0,
+            named: None,
+            tail,
+        }
+    }
+}
+
+/// The parts of a header a width keeps.
 #[derive(Clone, Copy, Debug)]
 struct Kept {
     label: bool,
+    model: bool,
     /// When true, counts render as compact marks (`● 2  ✗ 1  ✓ 2`) instead
     /// of words (`2 running · 1 failed · 2 done`).
     marks: bool,
-    /// Non-failed dim counts after the first kept in marks mode.
+    /// Counts other than the first and the failed one kept in marks mode.
     extras: usize,
-    newest: bool,
-    /// The newest shell's command, or the newest agent's name.
+    hidden: bool,
+    named: bool,
+    /// The named task's command or activity, and its time.
     what: bool,
     time: bool,
+    /// Whether the named task's name may be cut to fit.
+    cut_name: bool,
     /// Whether the first count is kept alongside a failed count. Only set
     /// false as a last resort when both cannot fit in the terminal width.
     first: bool,
 }
 
-/// The row under the composer: the label, how many tasks run and how many
-/// failed or finished, then (separated by a dim bar) the newest running
-/// task, its mark, name or id, command, and time; with `tail`, such as the
-/// key that opens the tray, dim at the right. Nothing but the tail while
-/// there are no tasks.
+/// The header's left part and its tail, which ends the row, `width` cells
+/// between them; nothing but the tail with nothing to count.
 ///
-/// Narrower, it gives up its parts whole in a defined order: the featured
-/// command shrinks to [`FLEX_MIN`] cells and drops, then the featured time
-/// and featured task drop, then counts switch from words to marks
-/// (`● 2  ✗ 1  ✓ 2`), then the label drops, then dim non-failed counts drop
-/// from the end. The failed count is never lost while it fits: on a row too
-/// narrow for it beside the tail, the tail gives way first.
-#[allow(clippy::too_many_arguments)]
-pub fn standing(
-    tasks: &[Task],
-    newest: Option<Task>,
-    at: Duration,
-    now: Duration,
-    width: usize,
-    look: Look,
-    live: bool,
-    tail: Option<&str>,
-) -> (Line<'static>, Line<'static>) {
-    let tail = tail.map_or_else(Line::default, |text| Line::styled(one_line(text), dim()));
-    if tasks.is_empty() {
+/// Narrower, it gives up its parts whole in a defined order: the model;
+/// then the named task's command or activity, which first shrinks to
+/// [`FLEX_MIN`] cells; then the counts' words, for marks (`● 2  ✗ 1  ✓ 2`);
+/// then the named task's time, and the task itself, its name cut before it
+/// goes. Without it the counts have their words again where those fit; then
+/// marks; then `+N more` goes; then the label; then counts from the end,
+/// but for the first and the failed one. The failed count is never lost
+/// while it fits: on a row too narrow for it beside the tail, the tail
+/// gives way first.
+pub(crate) fn header(header: &Header, width: usize, look: Look) -> (Line<'static>, Line<'static>) {
+    let tail = header
+        .tail
+        .map_or_else(Line::default, |text| Line::styled(one_line(text), dim()));
+    if header.counts.is_empty() {
         return (Line::default(), tail);
     }
-    let word_counts = counts(tasks, look);
-    let compact = mark_counts(&word_counts);
+    let compact = mark_counts(&header.counts);
     let failed_at = compact
         .iter()
-        .position(|count| count.failed)
+        .position(|count| count.phase == Phase::Failed)
         .filter(|at| *at > 0);
-    let extras = compact.len() - 1 - usize::from(failed_at.is_some());
     let mut kept = Kept {
         label: true,
+        model: header.model.is_some(),
         marks: false,
-        extras,
-        newest: newest.is_some(),
+        extras: compact.len() - 1 - usize::from(failed_at.is_some()),
+        hidden: header.hidden > 0,
+        named: header.named.is_some(),
         what: true,
         time: true,
+        cut_name: false,
         first: true,
     };
     let mut levels = vec![kept];
-    // 1. Drop featured command, then time, then featured task.
-    if kept.newest {
-        kept.what = false;
-        levels.push(kept);
-        kept.time = false;
-        levels.push(kept);
-        kept.newest = false;
+    if kept.model {
+        kept.model = false;
         levels.push(kept);
     }
-    // 2. Switch words to marks while keeping every count.
+    if kept.named {
+        kept.what = false;
+        levels.push(kept);
+        let mut brief = Kept {
+            marks: true,
+            ..kept
+        };
+        levels.push(brief);
+        brief.time = false;
+        levels.push(brief);
+        brief.cut_name = true;
+        levels.push(brief);
+        kept.named = false;
+        levels.push(kept);
+    }
     kept.marks = true;
     levels.push(kept);
-    // 3. Drop the label.
+    if kept.hidden {
+        kept.hidden = false;
+        levels.push(kept);
+    }
     kept.label = false;
     levels.push(kept);
-    // 4. Drop non-failed dim mark counts from the end, never dropping failed.
     while kept.extras > 0 {
         kept.extras -= 1;
         levels.push(kept);
@@ -454,64 +563,49 @@ pub fn standing(
         0 => width,
         cells => width.saturating_sub(cells + 2),
     };
+    let fitted = |kept: Kept, room: usize| {
+        let (counts, failed_at) = if kept.marks {
+            (&compact, failed_at)
+        } else {
+            (&header.counts, None)
+        };
+        header_row(header, counts, failed_at, kept, room, look)
+    };
     for (room, tail) in [(beside, tail), (width, Line::default())] {
-        for kept in &levels {
-            let active = if kept.marks { &compact } else { &word_counts };
-            if let Some(line) = standing_row(
-                active,
-                if kept.marks { failed_at } else { None },
-                newest,
-                *kept,
-                at,
-                now,
-                room,
-                look,
-                live,
-            ) {
-                return (line, tail);
-            }
+        if let Some(line) = levels.iter().find_map(|kept| fitted(*kept, room)) {
+            return (line, tail);
         }
     }
     // Last resort when even first + failed cannot fit in `width`: keep the
-    // failed count alone if present, else the first count alone.
-    if failed_at.is_some() {
-        kept.first = false;
-        if let Some(line) = standing_row(
-            &compact, failed_at, newest, kept, at, now, width, look, live,
-        ) {
-            return (line, Line::default());
-        }
-    }
-    (Line::default(), Line::default())
+    // failed count alone.
+    kept.first = failed_at.is_none();
+    (fitted(kept, width).unwrap_or_default(), Line::default())
 }
 
-/// The standing row with the parts `kept` keeps, or `None` when they do
-/// not fit in `room`.
-#[allow(clippy::too_many_arguments)]
-fn standing_row(
+/// The header with the parts `kept` keeps, or `None` when they do not fit
+/// in `room`.
+fn header_row(
+    header: &Header,
     counts: &[Count],
     failed_at: Option<usize>,
-    newest: Option<Task>,
     kept: Kept,
-    at: Duration,
-    now: Duration,
     room: usize,
     look: Look,
-    live: bool,
 ) -> Option<Line<'static>> {
     let mut head = Vec::new();
     if kept.label {
-        // Once nothing runs or failed, the whole row is dim: what finished
-        // stays in reach without asking for a look.
-        let quiet = counts.iter().all(|count| count.style == dim());
+        // Once nothing runs or asks for a look, the whole row is dim: what
+        // finished stays in reach.
+        let quiet = counts.iter().all(|count| count.phase.at_rest());
         head.push(Span::styled(
-            label(live),
-            if quiet {
-                dim()
-            } else {
-                Style::new().add_modifier(Modifier::BOLD)
-            },
+            header.label,
+            if quiet { dim() } else { bold() },
         ));
+    }
+    if kept.model
+        && let Some(model) = &header.model
+    {
+        head.push(Span::styled(format!("{}{model}", copy::STATUS_SEP), dim()));
     }
     let mut extras = kept.extras;
     let mut shown = 0;
@@ -531,12 +625,8 @@ fn standing_row(
         if !keep {
             continue;
         }
-        if shown > 0 {
-            if kept.marks {
-                head.push(Span::raw("  "));
-            } else {
-                head.push(Span::styled(copy::STATUS_SEP, dim()));
-            }
+        if shown > 0 && !kept.marks {
+            head.push(Span::styled(copy::STATUS_SEP, dim()));
         } else if !head.is_empty() {
             head.push(Span::raw("  "));
         }
@@ -552,39 +642,47 @@ fn standing_row(
         }
         shown += 1;
     }
-    // The newest running task, separated visually from the counts: an agent
-    // shows its name, which gives way as its command does a shell's; a shell
-    // shows its id, command, and time.
-    let mut flex: Option<(String, Style)> = None;
+    if kept.hidden {
+        head.push(Span::styled(
+            format!("  +{} {}", header.hidden, copy::MORE),
+            dim(),
+        ));
+    }
+    // The named task, separated visually from the counts: its mark and
+    // name, `failed` for a failure, its command or activity, and its time.
+    // One of them takes what room the others leave.
     let mut tail = Vec::new();
-    let sep = if look.classic { " | " } else { " │ " };
-    match newest.filter(|_| kept.newest) {
-        Some(task @ Task::Agent(agent)) if kept.what => {
-            head.extend([
-                Span::styled(sep, dim()),
-                mark(task.phase(), look),
-                Span::raw(" "),
-            ]);
-            flex = Some((one_line(&agent.name), accent(look.tones)));
-        }
-        Some(task @ Task::Shell(job)) => {
-            head.extend([
-                Span::styled(sep, dim()),
-                mark(task.phase(), look),
-                Span::raw(" "),
-                Span::styled(one_line(&job.id), accent(look.tones)),
-            ]);
-            if kept.what {
+    let mut flex: Option<(String, Style)> = None;
+    if let Some(named) = header.named.as_ref().filter(|_| kept.named) {
+        let sep = if look.classic { " | " } else { " │ " };
+        head.extend([
+            Span::styled(sep, dim()),
+            mark(named.phase, look),
+            Span::raw(" "),
+        ]);
+        let word = (named.phase == Phase::Failed).then(|| {
+            Span::styled(
+                format!(" {}", phase_word(Phase::Failed)),
+                transcript::red(look),
+            )
+        });
+        let name = cut(&named.name, NAME_MAX);
+        if kept.cut_name {
+            flex = Some((name, bold()));
+            tail.extend(word);
+        } else {
+            head.push(Span::styled(name, bold()));
+            head.extend(word);
+            if kept.what && !named.what.is_empty() {
                 head.push(Span::raw("  "));
-                flex = Some((one_line(&job.command), Style::new()));
-            }
-            if kept.time
-                && let Some(time) = task.time(at, now)
-            {
-                tail.push(Span::styled(format!("  {time}"), dim()));
+                flex = Some((named.what.clone(), Style::new()));
             }
         }
-        _ => {}
+        if kept.time
+            && let Some(time) = &named.time
+        {
+            tail.push(Span::styled(format!("  {time}"), dim()));
+        }
     }
     let fixed = Line::from(head.clone()).width() + Line::from(tail.clone()).width();
     if fixed > room {
@@ -601,9 +699,44 @@ fn standing_row(
     Some(Line::from(head))
 }
 
+/// The row under the composer: the label, how many tasks run and how many
+/// failed or finished, then (separated by a dim bar) the `named` task, its
+/// mark, name or id, command or activity, and time; with `tail`, such as
+/// the key that opens the tray, dim at the right ([`header`] says how it
+/// gives way). `hidden` running tasks are at work but have no row under it.
+#[allow(clippy::too_many_arguments)]
+pub fn standing(
+    tasks: &[Task],
+    named: Option<Task>,
+    hidden: usize,
+    clock: Clock,
+    width: usize,
+    look: Look,
+    live: bool,
+    tail: Option<&str>,
+) -> (Line<'static>, Line<'static>) {
+    let counts = counts(tasks.iter().map(|task| task.count_word()), look);
+    let named = named.map(|task| Named {
+        phase: task.phase(),
+        name: one_line(task.name()),
+        what: one_line(&task.what()),
+        // A failure says what went wrong; how long it took is the list's.
+        time: task.time(clock).filter(|_| task.phase() == Phase::Running),
+    });
+    header(
+        &Header {
+            hidden,
+            named,
+            ..Header::new(label(live), counts, tail)
+        },
+        width,
+        look,
+    )
+}
+
 /// `text` cut to `cells`, its ellipsis right after the last cell kept that
 /// is not a space.
-fn cut(text: &str, cells: usize) -> String {
+pub(crate) fn cut(text: &str, cells: usize) -> String {
     let cut = fit(text, cells);
     match cut.strip_suffix('…') {
         Some(kept) if kept.ends_with(' ') => format!("{}…", kept.trim_end()),
@@ -618,11 +751,11 @@ fn padded(text: &str, cells: usize) -> String {
     format!("{cut}{}", " ".repeat(fill))
 }
 
-/// Cells between a row's end and the terminal's, where the standing row
-/// and the box's contents end too.
-const MARGIN: usize = 2;
-/// Cells before a row's name: the selection pointer and the mark, each
-/// with the cell after it.
+/// Cells between a row's end and the terminal's, where the headers and the
+/// box's contents end too.
+pub(crate) const MARGIN: usize = 2;
+/// Cells before a row's name: the selection pointer, or the margin, and
+/// the mark, each with the cell after it.
 const LEAD: usize = 4;
 const GAP: usize = 2;
 /// The name column's fewest cells before the state word and the time give
@@ -632,6 +765,142 @@ const NAME_SHARE: usize = 12;
 const NAME_MAX: usize = 24;
 /// The fewest cells of a command or model worth showing.
 const WHAT_MIN: usize = 6;
+
+/// Rows listed at most under a header; more are counted on it.
+pub const MAX_ROWS: usize = 3;
+/// The fewest columns that take rows under a header.
+pub(crate) const MIN_COLUMNS: usize = 12;
+const MODEL_MAX: usize = 24;
+/// The fewest cells of activity beside a model column.
+const MODEL_WHAT_MIN: usize = 20;
+
+/// The columns of the rows under a header, the crew's agents or the running
+/// tasks: the mark, the name, the model when agents differ in it, what it
+/// is doing now, and the time, flush right; each `None` once it has given
+/// way. The model goes first, then what it is doing, then the time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Panel {
+    /// The cells a row takes, its margin left out.
+    end: usize,
+    pub name: usize,
+    pub model: Option<usize>,
+    pub what: Option<usize>,
+    time: Option<usize>,
+}
+
+impl Panel {
+    pub(crate) fn new(
+        names: &[String],
+        models: &[Option<String>],
+        times: &[Option<String>],
+        width: usize,
+    ) -> Self {
+        let widest =
+            |texts: &[Option<String>]| texts.iter().flatten().map(|text| text.width()).max();
+        let end = width.saturating_sub(MARGIN);
+        let time = widest(times).filter(|cells| end >= LEAD + 4 + GAP + cells);
+        let avail = end.saturating_sub(LEAD + time.map_or(0, |cells| GAP + cells));
+        let name_full = names
+            .iter()
+            .map(|name| name.width())
+            .max()
+            .unwrap_or(0)
+            .min(NAME_MAX)
+            .min(avail);
+        let mut name = name_full;
+        if avail >= 12 {
+            name = name.min((avail / 2).max(NAME_MIN));
+        }
+        let rest = avail - name;
+        let model = widest(models)
+            .map(|cells| cells.min(MODEL_MAX))
+            .filter(|cells| rest >= GAP + cells + GAP + MODEL_WHAT_MIN);
+        let what = (rest - model.map_or(0, |cells| GAP + cells))
+            .checked_sub(GAP)
+            .filter(|cells| *cells >= WHAT_MIN);
+        if what.is_none() {
+            name = name_full;
+        }
+        Self {
+            end,
+            name,
+            model,
+            what,
+            time,
+        }
+    }
+
+    /// One row. `name` and `what` are already cut to their columns.
+    pub(crate) fn row(
+        &self,
+        mark: Span<'static>,
+        name: Vec<Span<'static>>,
+        model: &str,
+        what: Vec<Span<'static>>,
+        time: Option<&str>,
+    ) -> Line<'static> {
+        let mut line = Line::from(vec![Span::raw("  "), mark, Span::raw(" ")]);
+        let to = |line: &mut Line<'static>, cells: usize| {
+            let fill = cells.saturating_sub(line.width());
+            line.push_span(Span::raw(" ".repeat(fill)));
+        };
+        line.extend(name);
+        let mut at = LEAD + self.name;
+        if let Some(cells) = self.model {
+            to(&mut line, at + GAP);
+            line.push_span(Span::styled(cut(model, cells), dim()));
+            at += GAP + cells;
+        }
+        if self.what.is_some() {
+            to(&mut line, at + GAP);
+            line.extend(what);
+        }
+        if let (Some(_), Some(time)) = (self.time, time) {
+            to(&mut line, self.end.saturating_sub(time.width()));
+            line.push_span(Span::styled(time.to_owned(), dim()));
+        }
+        line
+    }
+}
+
+/// The rows the running tasks want under the standing row: one each up to
+/// [`MAX_ROWS`], and none for a single one, which the standing row names.
+pub fn wanted_rows(running: usize, width: usize) -> usize {
+    if running < 2 || width < MIN_COLUMNS {
+        0
+    } else {
+        running.min(MAX_ROWS)
+    }
+}
+
+/// The first `rows` of the `running` tasks, one row each in the crew
+/// panel's columns ([`Panel`]).
+pub fn running_rows(
+    running: &[Task],
+    rows: usize,
+    clock: Clock,
+    width: usize,
+    look: Look,
+) -> Vec<Line<'static>> {
+    let shown = &running[..rows.min(running.len())];
+    let names: Vec<String> = shown.iter().map(|task| one_line(task.name())).collect();
+    let times: Vec<Option<String>> = shown.iter().map(|task| task.time(clock)).collect();
+    let panel = Panel::new(&names, &[], &times, width);
+    shown
+        .iter()
+        .zip(names.iter().zip(&times))
+        .map(|(task, (name, time))| {
+            let what = cut(&one_line(&task.what()), panel.what.unwrap_or(0));
+            panel.row(
+                mark(task.phase(), look),
+                vec![Span::styled(cut(name, panel.name), bold())],
+                "",
+                vec![Span::raw(what)],
+                time.as_deref(),
+            )
+        })
+        .collect()
+}
 
 /// The list's columns: the name's cells, then the command or model's, the
 /// state word's, and the time's, each `None` once it has given way.
@@ -650,13 +919,13 @@ struct Columns {
 /// room, then the time and the state word go, so a name keeps
 /// [`NAME_MIN`] cells where any fit. Once the state word has gone, the
 /// name takes the row: the mark still says how the task is doing.
-fn columns(tasks: &[Task], at: Duration, now: Duration, end: usize) -> Columns {
+fn columns(tasks: &[Task], clock: Clock, end: usize) -> Columns {
     let widest = |cells: &mut dyn Iterator<Item = usize>| cells.max().unwrap_or(0);
     let name_full = widest(&mut tasks.iter().map(|task| one_line(task.name()).width()));
     let word_full = widest(&mut tasks.iter().map(|task| task.word().width()));
     let time_full = tasks
         .iter()
-        .filter_map(|task| task.time(at, now))
+        .filter_map(|task| task.time(clock))
         .map(|time| time.width())
         .max();
     let name_least = NAME_MIN.min(name_full);
@@ -716,15 +985,14 @@ pub struct Listed {
 pub fn list(
     tasks: &[Task],
     selected: Option<&TaskId>,
-    at: Duration,
-    now: Duration,
+    clock: Clock,
     width: usize,
     look: Look,
     live: bool,
 ) -> Listed {
     let chosen = self::selected(tasks, selected).map(Task::id);
     let end = width.saturating_sub(MARGIN);
-    let cols = columns(tasks, at, now, end);
+    let cols = columns(tasks, clock, end);
     let pointer = if look.classic { ">" } else { "▸" };
     let agent_count = tasks.iter().filter(|t| t.group() == Group::Agents).count();
     let shell_count = tasks.iter().filter(|t| t.group() == Group::Shells).count();
@@ -751,8 +1019,8 @@ pub fn list(
         listed.rows.push(listed.lines.len());
         listed
             .lines
-            .push(row(task, picked, pointer, cols, end, at, now, look));
-        let detail = extra_detail(task, cols, end, at, now);
+            .push(row(task, picked, pointer, cols, end, clock, look));
+        let detail = extra_detail(task, cols, end, clock);
         detail_somewhere |= detail.is_some();
         if picked {
             if let Some(detail) = detail {
@@ -788,16 +1056,10 @@ pub fn list_footer(width: usize) -> Option<Line<'static>> {
 /// Extra detail shown under a selected task: a shell's newest output line,
 /// or an agent's closing words when they did not fit whole in the row's
 /// detail column.
-fn extra_detail(
-    task: Task,
-    cols: Columns,
-    end: usize,
-    at: Duration,
-    now: Duration,
-) -> Option<String> {
+fn extra_detail(task: Task, cols: Columns, end: usize, clock: Clock) -> Option<String> {
     let detail = task.detail()?;
     if let Task::Agent(_) = task
-        && let Some(what_w) = row_what_width(task, cols, end, at, now)
+        && let Some(what_w) = row_what_width(task, cols, end, clock)
         && detail.width() <= what_w
     {
         return None;
@@ -806,18 +1068,12 @@ fn extra_detail(
 }
 
 /// Width of the `what` column for `task`, when the list draws one.
-fn row_what_width(
-    task: Task,
-    cols: Columns,
-    end: usize,
-    at: Duration,
-    now: Duration,
-) -> Option<usize> {
+fn row_what_width(task: Task, cols: Columns, end: usize, clock: Clock) -> Option<usize> {
     cols.what?;
     let word_w = cols.word?;
     let time_w = cols
         .time
-        .filter(|_| task.time(at, now).is_some())
+        .filter(|_| task.time(clock).is_some())
         .map_or(0, |tw| GAP + tw);
     let right_w = word_w + time_w;
     Some(end.saturating_sub(LEAD + cols.name + GAP + GAP + right_w))
@@ -863,13 +1119,12 @@ fn row(
     pointer: &str,
     cols: Columns,
     end: usize,
-    at: Duration,
-    now: Duration,
+    clock: Clock,
     look: Look,
 ) -> Line<'static> {
     let time = cols
         .time
-        .and_then(|tw| task.time(at, now).map(|text| (text, tw)));
+        .and_then(|tw| task.time(clock).map(|text| (text, tw)));
     let right_w = cols
         .word
         .map_or(0, |ww| ww + time.as_ref().map_or(0, |(_, tw)| GAP + *tw));
@@ -895,7 +1150,7 @@ fn row(
             },
         ),
     ];
-    if let Some(cells) = row_what_width(task, cols, end, at, now) {
+    if let Some(cells) = row_what_width(task, cols, end, clock) {
         spans.push(Span::raw(" ".repeat(GAP)));
         spans.push(Span::styled(
             padded(&one_line(&task.what()), cells),
@@ -929,6 +1184,7 @@ pub(crate) mod samples {
             state,
             route: Some("faux/faux-2".into()),
             detail: None,
+            elapsed: None,
             file: None,
         }
     }
@@ -1008,6 +1264,8 @@ mod tests {
     fn marks_are_the_transcripts_and_tell_phases_apart_without_colour() {
         let phases = [
             Phase::Running,
+            Phase::Asking,
+            Phase::Queued,
             Phase::Done,
             Phase::Failed,
             Phase::Stopped,
@@ -1024,9 +1282,9 @@ mod tests {
                 })
                 .collect();
             let expected = if classic {
-                ["*", "+", "x", "/", "o", "?"]
+                ["*", "?", "~", "+", "x", "/", "o", "!"]
             } else {
-                ["●", "✓", "✗", "⊘", "○", "?"]
+                ["●", "?", "◌", "✓", "✗", "⊘", "○", "!"]
             };
             assert_eq!(shapes, expected, "classic {classic}");
             for shape in &shapes {
@@ -1049,7 +1307,7 @@ mod tests {
     fn phases_and_words_follow_each_kind() {
         let cases = [
             (AgentState::Starting, Phase::Running, "starting"),
-            (AgentState::Working, Phase::Running, "working"),
+            (AgentState::Working, Phase::Running, "running"),
             (AgentState::Idle(None), Phase::Resting, "idle"),
             (AgentState::Saved(None), Phase::Resting, "saved"),
             (
@@ -1157,8 +1415,7 @@ mod tests {
         let agents = mixed();
         let jobs = shells();
         let tasks = order(&agents, &jobs);
-        let at = Duration::ZERO;
-        let listed = list(&tasks, None, at, at, 80, plain(), true);
+        let listed = list(&tasks, None, Clock::default(), 80, plain(), true);
         // The pointer hangs in the margin, so every mark lines up with the
         // labels, and rows end two cells short of the edge, as the box's
         // contents do.
@@ -1166,7 +1423,7 @@ mod tests {
             lines(&listed),
             [
                 "  Agents 3",
-                "▸ ● Explore auth     faux/faux-2                                       working",
+                "▸ ● Explore auth     faux/faux-2                                       running",
                 "  ✗ Run the tests    The request failed.                                failed",
                 "  ✓ Review the diff  The change reads well.                               done",
                 "  Shells 2 · they stop when Bake exits",
@@ -1179,7 +1436,7 @@ mod tests {
         // keeps a row for it.
         assert_eq!(listed.reserve, 1);
         let one = TaskId::Shell("bash-1".into());
-        let listed = list(&tasks, Some(&one), at, at, 80, plain(), true);
+        let listed = list(&tasks, Some(&one), Clock::default(), 80, plain(), true);
         let rows = lines(&listed);
         assert_eq!(
             rows[6],
@@ -1191,15 +1448,14 @@ mod tests {
         let listed = list(
             &tasks,
             Some(&TaskId::Shell("bash-2".into())),
-            at,
-            at,
+            Clock::default(),
             80,
             plain(),
             true,
         );
         assert_eq!(listed.selected, Some(4..7));
         // The preview notes samples once on the first group only.
-        let preview = lines(&list(&tasks, None, at, at, 80, plain(), false));
+        let preview = lines(&list(&tasks, None, Clock::default(), 80, plain(), false));
         assert_eq!(preview[0], "  Agents 3 · samples, nothing runs");
         assert_eq!(preview[4], "  Shells 2");
     }
@@ -1213,14 +1469,12 @@ mod tests {
         let agents = mixed();
         let jobs = shells();
         let tasks = order(&agents, &jobs);
-        let at = Duration::ZERO;
         for width in (0..=160).chain([400]) {
             for classic in [false, true] {
                 let listed = list(
                     &tasks,
                     None,
-                    at,
-                    at,
+                    Clock::default(),
                     width,
                     look(Tones::Ansi, classic, true),
                     true,
@@ -1234,11 +1488,11 @@ mod tests {
                 }
             }
         }
-        let at_width = |width| lines(&list(&tasks, None, at, at, width, plain(), true));
+        let at_width = |width| lines(&list(&tasks, None, Clock::default(), width, plain(), true));
         assert_eq!(
             at_width(60)[1..4],
             [
-                "▸ ● Explore auth     faux/faux-2                   working",
+                "▸ ● Explore auth     faux/faux-2                   running",
                 "  ✗ Run the tests    The request failed.            failed",
                 "  ✓ Review the diff  The change reads well.           done",
             ]
@@ -1247,22 +1501,22 @@ mod tests {
             at_width(60)[5],
             "  ● bash-2           bun run dev           running  1m 12s"
         );
-        assert_eq!(at_width(40)[1], "▸ ● Explore auth               working");
+        assert_eq!(at_width(40)[1], "▸ ● Explore auth               running");
         assert_eq!(at_width(40)[5], "  ● bash-2             running  1m 12s");
-        assert_eq!(at_width(30)[1], "▸ ● Explore auth     working");
+        assert_eq!(at_width(30)[1], "▸ ● Explore auth     running");
         assert_eq!(at_width(30)[5], "  ● bash-2   running  1m 12s");
         assert_eq!(at_width(20)[1], "▸ ● Explore auth  ");
         assert_eq!(at_width(20)[5], "  ● bash-2        ");
         assert_eq!(
             at_width(160)[1],
-            format!("▸ ● Explore auth     faux/faux-2{}working", " ".repeat(119))
+            format!("▸ ● Explore auth     faux/faux-2{}running", " ".repeat(119))
         );
         // A shell's id is short, so its command keeps the room an agent's
         // long name would take.
         let jobs = shells();
         let only = order(&[], &jobs);
         assert_eq!(
-            lines(&list(&only, None, at, at, 40, plain(), true))[1],
+            lines(&list(&only, None, Clock::default(), 40, plain(), true))[1],
             "▸ ● bash-2  bun run…   running  1m 12s"
         );
         // The tray footer fits wide, short, and narrow widths without panicking.
@@ -1297,18 +1551,17 @@ mod tests {
         let jobs = [job];
         let agents = [child];
         let tasks = order(&agents, &jobs);
-        let at = Duration::ZERO;
         for id in [
             TaskId::Agent("a\u{9b}".into()),
             TaskId::Shell("bash-\u{1b}[2J1".into()),
         ] {
             for width in [0, 10, 40, 80] {
-                let listed = list(&tasks, Some(&id), at, at, width, plain(), true);
+                let listed = list(&tasks, Some(&id), Clock::default(), width, plain(), true);
                 let (row, _) = standing(
                     &tasks,
                     tasks.first().copied(),
-                    at,
-                    at,
+                    0,
+                    Clock::default(),
                     width,
                     plain(),
                     true,
@@ -1323,8 +1576,7 @@ mod tests {
         let listed = list(
             &tasks,
             Some(&TaskId::Shell("bash-\u{1b}[2J1".into())),
-            at,
-            at,
+            Clock::default(),
             80,
             plain(),
             true,
@@ -1333,8 +1585,7 @@ mod tests {
         let listed = list(
             &tasks,
             Some(&TaskId::Agent("a\u{9b}".into())),
-            at,
-            at,
+            Clock::default(),
             80,
             plain(),
             true,
@@ -1347,9 +1598,17 @@ mod tests {
     }
 
     fn row_at(tasks: &[Task], newest: Option<Task>, width: usize, with_key: bool) -> String {
-        let at = Duration::ZERO;
         let key = with_key.then_some(copy::TASKS_KEY);
-        let (left, key) = standing(tasks, newest, at, at, width, plain(), true, key);
+        let (left, key) = standing(
+            tasks,
+            newest,
+            0,
+            Clock::default(),
+            width,
+            plain(),
+            true,
+            key,
+        );
         if key.width() == 0 {
             return text(&left);
         }
@@ -1357,9 +1616,9 @@ mod tests {
     }
 
     // Bake: the standing row reads what is in flight at a glance, and
-    // narrower gives up its parts whole in order: featured command, time,
-    // featured task, words->marks, label, then dim counts — never losing
-    // the failed count while it fits.
+    // narrower gives up its parts whole in order: the named task's command,
+    // the counts' words, the task's time, the task, the label, then dim
+    // counts — never losing the failed count while it fits.
     #[test]
     fn the_standing_row_gives_way_part_by_part() {
         let mut agents = mixed();
@@ -1368,7 +1627,7 @@ mod tests {
         let tasks = order(&agents, &jobs);
         let newest = Some(Task::Shell(&jobs[1]));
         let mut seen = Vec::new();
-        for width in [80, 70, 60, 50, 45, 30, 24, 18, 12, 9, 8, 5, 3, 2, 0] {
+        for width in [80, 70, 60, 50, 40, 30, 24, 18, 12, 9, 8, 5, 3, 2, 0] {
             seen.push((width, row_at(&tasks, newest, width, false)));
         }
         let expected = [
@@ -1380,12 +1639,9 @@ mod tests {
                 70,
                 "Tasks  2 running · 1 failed · 2 done · 1 stopped │ ● bash-2  1m 12s",
             ),
-            (
-                60,
-                "Tasks  2 running · 1 failed · 2 done · 1 stopped │ ● bash-2",
-            ),
-            (50, "Tasks  2 running · 1 failed · 2 done · 1 stopped"),
-            (45, "Tasks  ● 2  ✗ 1  ✓ 2  ⊘ 1"),
+            (60, "Tasks  ● 2  ✗ 1  ✓ 2  ⊘ 1 │ ● bash-2  1m 12s"),
+            (50, "Tasks  ● 2  ✗ 1  ✓ 2  ⊘ 1 │ ● bash-2  1m 12s"),
+            (40, "Tasks  ● 2  ✗ 1  ✓ 2  ⊘ 1 │ ● bash-2"),
             (30, "Tasks  ● 2  ✗ 1  ✓ 2  ⊘ 1"),
             (24, "● 2  ✗ 1  ✓ 2  ⊘ 1"),
             (18, "● 2  ✗ 1  ✓ 2  ⊘ 1"),
@@ -1403,25 +1659,37 @@ mod tests {
         // yields before the failed count is ever lost.
         assert_eq!(
             row_at(&tasks, newest, 60, true),
-            "Tasks  2 running · 1 failed · 2 done · 1 stopped|Ctrl+G"
+            "Tasks  ● 2  ✗ 1  ✓ 2  ⊘ 1 │ ● bash-2  1m 12s|Ctrl+G"
         );
         assert_eq!(row_at(&tasks, newest, 20, true), "● 2  ✗ 1|Ctrl+G");
         assert_eq!(row_at(&tasks, newest, 12, true), "● 2  ✗ 1");
-        // A working agent as the newest shows its name, cut to fit, then
-        // drops whole before counts switch from words to marks.
+        // An agent shows what a shell does: its name, activity, and time.
+        // Its name, longer than a shell's id, is cut before it drops whole.
+        agents[2].detail = Some("bash · running the tests".into());
+        agents[2].elapsed = Some(Duration::from_secs(34));
+        let tasks = order(&agents, &jobs);
         let newest = Some(Task::Agent(&agents[2]));
-        assert_eq!(
-            row_at(&tasks, newest, 80, false),
-            "Tasks  2 running · 1 failed · 2 done · 1 stopped │ ● Explore auth"
-        );
-        assert_eq!(
-            row_at(&tasks, newest, 62, false),
-            "Tasks  2 running · 1 failed · 2 done · 1 stopped │ ● Explore…"
-        );
-        assert_eq!(
-            row_at(&tasks, newest, 58, false),
-            "Tasks  2 running · 1 failed · 2 done · 1 stopped"
-        );
+        let words = "Tasks  2 running · 1 failed · 2 done · 1 stopped";
+        let marks = "Tasks  ● 2  ✗ 1  ✓ 2  ⊘ 1";
+        for (width, head, named) in [
+            (
+                120,
+                words,
+                " │ ● Explore auth  bash · running the tests  34s",
+            ),
+            (80, words, " │ ● Explore auth  bash ·…  34s"),
+            (76, words, " │ ● Explore auth  34s"),
+            (62, marks, " │ ● Explore auth  34s"),
+            (44, marks, " │ ● Explore auth"),
+            (40, marks, " │ ● Explore a…"),
+            (36, marks, ""),
+        ] {
+            assert_eq!(
+                row_at(&tasks, newest, width, false),
+                format!("{head}{named}"),
+                "{width}"
+            );
+        }
         // Nothing running: the failure leads; nothing failed either, the
         // row is a quiet count.
         let resting: Vec<Agent> = agents
@@ -1444,8 +1712,8 @@ mod tests {
             let (left, right) = standing(
                 &tasks,
                 None,
-                Duration::ZERO,
-                Duration::ZERO,
+                0,
+                Clock::default(),
                 width,
                 plain(),
                 true,
@@ -1460,13 +1728,150 @@ mod tests {
         assert_eq!(tail(8), "✓ 1|");
     }
 
+    fn time_at(tasks: &[Task], rows: usize, clock: Clock, width: usize, look: Look) -> Vec<String> {
+        running_rows(tasks, rows, clock, width, look)
+            .iter()
+            .map(text)
+            .collect()
+    }
+
+    // Several running tasks take a row each, a single one none; an agent
+    // and a shell share the columns, their times flush right and going on
+    // from each kind's own report.
+    #[test]
+    fn running_tasks_take_a_row_each_in_shared_columns() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 9].map(|running| wanted_rows(running, 80)),
+            [0, 0, 2, 3, 3, 3]
+        );
+        assert_eq!(wanted_rows(3, MIN_COLUMNS - 1), 0);
+        let mut explorer = agent("e", "Explore auth", AgentState::Working);
+        explorer.detail = Some("bash · running the tests".into());
+        explorer.elapsed = Some(Duration::from_secs(34));
+        let untimed = agent("u", "調査する", AgentState::Starting);
+        let dev = shell("bash-2", "bun run dev --watch", JobState::Running, 72);
+        let running = [
+            Task::Shell(&dev),
+            Task::Agent(&explorer),
+            Task::Agent(&untimed),
+        ];
+        let clock = Clock {
+            now: Duration::from_secs(10),
+            agents_at: Duration::from_secs(4),
+            jobs_at: Duration::from_secs(9),
+        };
+        let at = |width| time_at(&running, 3, clock, width, plain());
+        assert_eq!(
+            at(60),
+            [
+                "  ● bash-2        bun run dev --watch               1m 13s",
+                "  ● Explore auth  bash · running the tests             40s",
+                "  ● 調査する      faux/faux-2",
+            ]
+        );
+        // Narrower, what a task does gives way, then the time; the mark and
+        // the name stay.
+        assert_eq!(
+            at(40)[..2],
+            [
+                "  ● bash-2        bun run dev…  1m 13s",
+                "  ● Explore auth  bash · runn…     40s",
+            ]
+        );
+        assert_eq!(
+            at(26)[..2],
+            ["  ● bash-2        1m 13s", "  ● Explore auth     40s"]
+        );
+        assert_eq!(at(15)[1], "  ● Explore…");
+        // One row fewer lists one task fewer, the newest kept.
+        assert_eq!(time_at(&running, 1, clock, 60, plain()).len(), 1);
+        let classic = time_at(&running, 1, clock, 60, look(Tones::None, true, true));
+        assert!(classic[0].starts_with("  * bash-2"), "{classic:?}");
+        for width in 0..=160 {
+            for row in at(width) {
+                assert!(row.width() <= width.max(LEAD + 1), "{width}: {row:?}");
+            }
+        }
+    }
+
+    // More running tasks than rows are counted on the header, which keeps
+    // that count longer than the words of the others.
+    #[test]
+    fn the_header_counts_the_running_tasks_without_a_row() {
+        let jobs: Vec<BackgroundJob> = (1..=5)
+            .map(|n| shell(&format!("bash-{n}"), "sleep 9", JobState::Running, n))
+            .collect();
+        let agents = [agent("t", "Tester", AgentState::Idle(Some(Ended::Failed)))];
+        let tasks = order(&agents, &jobs);
+        let at = |width| {
+            let (row, _) = standing(
+                &tasks,
+                None,
+                2,
+                Clock::default(),
+                width,
+                plain(),
+                true,
+                None,
+            );
+            text(&row)
+        };
+        assert_eq!(at(60), "Tasks  5 running · 1 failed  +2 more");
+        assert_eq!(at(30), "Tasks  ● 5  ✗ 1  +2 more");
+        assert_eq!(at(20), "Tasks  ● 5  ✗ 1");
+        assert_eq!(at(10), "● 5  ✗ 1");
+        assert_eq!(at(4), "✗ 1");
+    }
+
+    // Once nothing runs, the header names what failed: its name and
+    // `failed` in red, then why. The counts give up their words before the
+    // name goes, and the failed count outlasts it.
+    #[test]
+    fn a_failure_is_named_once_nothing_runs() {
+        let agents: Vec<Agent> = mixed().into_iter().take(2).collect();
+        let tasks = order(&agents, &[]);
+        let failed = Some(Task::Agent(&agents[1]));
+        let mut seen = Vec::new();
+        for width in [80, 50, 40, 36, 28, 20, 8, 3] {
+            seen.push((width, row_at(&tasks, failed, width, false)));
+        }
+        assert_eq!(
+            seen,
+            [
+                (
+                    80,
+                    "Tasks  1 failed · 1 done │ ✗ Run the tests failed  The request failed."
+                ),
+                (50, "Tasks  1 failed · 1 done │ ✗ Run the tests failed"),
+                (40, "Tasks  ✗ 1  ✓ 1 │ ✗ Run the tests failed"),
+                (36, "Tasks  ✗ 1  ✓ 1 │ ✗ Run the… failed"),
+                (28, "Tasks  1 failed · 1 done"),
+                (20, "Tasks  ✗ 1  ✓ 1"),
+                (8, "✗ 1  ✓ 1"),
+                (3, "✗ 1"),
+            ]
+            .map(|(width, row)| (width, row.to_owned()))
+        );
+        let (row, _) = standing(
+            &tasks,
+            failed,
+            0,
+            Clock::default(),
+            80,
+            look(Tones::Ansi, false, true),
+            true,
+            None,
+        );
+        let word = row.spans.iter().find(|span| span.content == " failed");
+        assert_eq!(word.expect("the word").style.fg, Some(Color::Red));
+    }
+
     // The failed count is red in colour; without colour it is drawn plain
     // while the finished counts are dim, so it still stands out.
     #[test]
     fn the_failed_count_asks_for_a_look() {
         let agents = mixed();
         let tasks = order(&agents, &[]);
-        let at = Duration::ZERO;
         for (tones, fg) in [
             (Tones::Ansi, Some(Color::Red)),
             (Tones::TrueColor, Some(Color::Rgb(0xef, 0x44, 0x44))),
@@ -1475,8 +1880,8 @@ mod tests {
             let (row, _) = standing(
                 &tasks,
                 None,
-                at,
-                at,
+                0,
+                Clock::default(),
                 80,
                 look(tones, false, true),
                 true,
@@ -1502,7 +1907,7 @@ mod tests {
         // With nothing running or failed, the whole row is dim.
         let calm = [agent("a", "A", AgentState::Idle(Some(Ended::Completed)))];
         let tasks = order(&calm, &[]);
-        let (row, _) = standing(&tasks, None, at, at, 80, plain(), true, None);
+        let (row, _) = standing(&tasks, None, 0, Clock::default(), 80, plain(), true, None);
         assert_eq!(row.to_string(), "Tasks  1 done");
         for span in row.spans.iter().filter(|s| !s.content.trim().is_empty()) {
             assert!(span.style.add_modifier.contains(Modifier::DIM), "{span:?}");

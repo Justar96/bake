@@ -1,9 +1,13 @@
 //! Puts selected text on the clipboard.
 //!
 //! Over SSH the terminal's own clipboard is the user's, so OSC 52 goes first
-//! and no remote helper is run. Otherwise macOS uses `pbcopy`, Windows `clip`,
-//! WSL (including Windows Terminal) `clip.exe`, Wayland `wl-copy`, and X11
+//! and no remote helper is run. Otherwise macOS uses `pbcopy`, Windows and WSL
+//! (including Windows Terminal) PowerShell, Wayland `wl-copy`, and X11
 //! `xclip` then `xsel`. When no tool succeeds, bounded OSC 52 is the fallback.
+//!
+//! `clip.exe` is not used: given a byte order mark it leaves the mark at the
+//! start of the clipboard, where it pastes as an invisible U+FEFF, and
+//! without one it guesses the encoding and garbles some text.
 
 mod transport;
 
@@ -49,18 +53,31 @@ impl Platform {
 pub struct Tool {
     pub program: &'static str,
     pub args: &'static [&'static str],
-    /// `clip` reads UTF-16 when the input starts with its byte order mark,
-    /// and the console code page otherwise.
-    pub utf16: bool,
+    /// Whether the text is sent as Base64 of its UTF-8, which reaches
+    /// PowerShell whole under every console code page.
+    pub base64: bool,
 }
 
-const fn tool(program: &'static str, args: &'static [&'static str], utf16: bool) -> Tool {
+const fn tool(program: &'static str, args: &'static [&'static str], base64: bool) -> Tool {
     Tool {
         program,
         args,
-        utf16,
+        base64,
     }
 }
+
+/// Sets the Windows clipboard to the Base64 UTF-8 text on standard input,
+/// character for character; a clipboard another program holds is an error,
+/// so the copy reads as failed. It has no double quote, which Windows and
+/// WSL command lines would each need escaped.
+const WINDOWS_COPY: &[&str] = &[
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    "$ErrorActionPreference = 'Stop'; \
+     $b = [Convert]::FromBase64String([Console]::In.ReadToEnd()); \
+     Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString($b))",
+];
 
 /// Where copied text goes, read once from the environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +120,8 @@ impl Clipboard {
         }
         match self.platform {
             Platform::MacOs => vec![tool("pbcopy", &[], false)],
-            Platform::Windows => vec![tool("clip", &[], true)],
-            Platform::Other if self.wsl => vec![tool("clip.exe", &[], true)],
+            Platform::Windows => vec![tool("powershell", WINDOWS_COPY, true)],
+            Platform::Other if self.wsl => vec![tool("powershell.exe", WINDOWS_COPY, true)],
             Platform::Other => {
                 let mut tools = Vec::new();
                 if self.wayland {
@@ -323,7 +340,7 @@ mod tests {
     #[test]
     fn each_platform_tries_its_own_tools() {
         assert_eq!(programs(clipboard(Platform::MacOs, &[])), ["pbcopy"]);
-        assert_eq!(programs(clipboard(Platform::Windows, &[])), ["clip"]);
+        assert_eq!(programs(clipboard(Platform::Windows, &[])), ["powershell"]);
         assert_eq!(programs(clipboard(Platform::Other, &[])), ["xclip", "xsel"]);
         assert_eq!(
             programs(clipboard(
@@ -334,23 +351,23 @@ mod tests {
         );
         assert_eq!(
             programs(clipboard(Platform::Other, &[("WSL_DISTRO_NAME", "Ubuntu")])),
-            ["clip.exe"]
+            ["powershell.exe"]
         );
         assert_eq!(
             programs(clipboard(
                 Platform::Other,
                 &[("WSL_INTEROP", "/run/WSL/1_interop")]
             )),
-            ["clip.exe"]
+            ["powershell.exe"]
         );
-        // WSL under Windows Terminal still prefers clip.exe locally for
+        // WSL under Windows Terminal still prefers PowerShell locally for
         // confirmation, Unicode, and selections larger than the OSC 52 cap.
         let wt = clipboard(
             Platform::Other,
             &[("WSL_DISTRO_NAME", "Ubuntu"), ("WT_SESSION", "1")],
         );
-        assert_eq!(programs(wt), ["clip.exe"]);
-        assert!(wt.tools()[0].utf16);
+        assert_eq!(programs(wt), ["powershell.exe"]);
+        assert!(wt.tools()[0].base64);
         assert!(!wt.terminal_first());
         assert_eq!(
             wt.terminal_copy("hi").as_deref(),

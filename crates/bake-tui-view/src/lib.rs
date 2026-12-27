@@ -8,6 +8,7 @@
 
 pub mod activity;
 pub mod agents;
+mod card_copy;
 pub mod cards;
 pub mod codemode;
 pub mod completion;

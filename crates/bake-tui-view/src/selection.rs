@@ -190,6 +190,85 @@ pub(crate) struct SourceLine {
     pub(crate) wrapped_to_next: bool,
 }
 
+impl SourceLine {
+    /// `text` as drawn from column `at`, where no source was found for it.
+    pub(crate) fn drawn(text: &str, at: usize) -> Self {
+        let mut byte = 0;
+        let spans = cells(text)
+            .into_iter()
+            .map(|(grapheme, from, to)| {
+                let byte_start = byte;
+                byte += grapheme.len();
+                CellSpan {
+                    byte_start,
+                    byte_end: byte,
+                    from: at + from,
+                    to: at + to,
+                }
+            })
+            .collect();
+        Self {
+            gutter_cells: at,
+            content_col: at,
+            text: text.to_owned(),
+            spans,
+            wrapped_from_prev: false,
+            wrapped_to_next: false,
+        }
+    }
+}
+
+/// Which copies hold a line: a diff copies its new side, unless only its
+/// old one is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Show {
+    Always,
+    New,
+    Old,
+    /// A status with no text beside it, copied only when selected alone.
+    Status,
+    /// Decoration, such as a box's edge or a rule.
+    Never,
+}
+
+/// What a tool card's drawn line holds inside its box ([`crate::card_copy`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CardLine {
+    /// The cells of its text, copied as drawn where there is no source.
+    pub(crate) region: (usize, usize),
+    /// The cells of the status riding on it, copied only when selected
+    /// alone, since it is not part of the text beside it.
+    pub(crate) status: (usize, usize),
+    /// Text copied whole in place of the cells, such as a fold's count.
+    pub(crate) literal: Option<String>,
+    /// In a side-by-side diff, the divider's column and the old side.
+    pub(crate) old: Option<(usize, Option<SourceLine>)>,
+    pub(crate) show: Show,
+}
+
+impl CardLine {
+    pub(crate) fn new(region: (usize, usize)) -> Self {
+        Self {
+            region,
+            status: (usize::MAX, usize::MAX),
+            literal: None,
+            old: None,
+            show: Show::Always,
+        }
+    }
+
+    pub(crate) fn never() -> Self {
+        Self {
+            show: Show::Never,
+            ..Self::new((0, 0))
+        }
+    }
+
+    pub(crate) fn old_mut(&mut self) -> Option<&mut SourceLine> {
+        self.old.as_mut().and_then(|(_, source)| source.as_mut())
+    }
+}
+
 /// One rendered transcript line paired with optional [`SourceLine`] metadata
 /// for faithful copy extraction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,9 +276,10 @@ pub(crate) struct CopyLine {
     /// The rendered visual line text, matching the terminal cell grid.
     pub(crate) visual: String,
     /// Structured source mapping when the line is backed by wrapped source
-    /// text; `None` for visual-only regions (tables, diagrams, banners, rules,
-    /// tool cards).
+    /// text; `None` for visual-only regions (tables, diagrams, banners).
     pub(crate) source: Option<SourceLine>,
+    /// Set for a line of a tool card, and for decoration no copy holds.
+    pub(crate) card: Option<CardLine>,
 }
 
 impl CopyLine {
@@ -208,6 +288,26 @@ impl CopyLine {
         Self {
             visual,
             source: None,
+            card: None,
+        }
+    }
+
+    /// A line copied from its cells `region`, or as `literal` whole.
+    pub(crate) fn region(visual: String, region: (usize, usize), literal: Option<&str>) -> Self {
+        Self {
+            card: Some(CardLine {
+                literal: literal.map(str::to_owned),
+                ..CardLine::new(region)
+            }),
+            ..Self::visual(visual)
+        }
+    }
+
+    /// A line that only decorates, such as a rule: no copy holds it.
+    pub(crate) fn decoration(visual: String) -> Self {
+        Self {
+            card: Some(CardLine::never()),
+            ..Self::visual(visual)
         }
     }
 }
@@ -311,9 +411,16 @@ fn slice_source_line(
 /// back to slicing rendered visual cells. Control characters other than `\t`
 /// and `\n` are stripped.
 ///
+/// A tool card's lines copy the text inside its box ([`CardLine`]), and a
+/// diff its new side, unless the selection holds only the old one.
+///
 /// Returns `None` when nothing is covered. Whitespace-only selections that
 /// cover actual characters return `Some(...)`.
 pub(crate) fn extract(range: Range, lines: &[(Anchor, CopyLine)]) -> Option<String> {
+    extract_side(range, lines, false).or_else(|| extract_side(range, lines, true))
+}
+
+fn extract_side(range: Range, lines: &[(Anchor, CopyLine)], old: bool) -> Option<String> {
     let mut out = String::new();
     let mut has_prev = false;
     let mut prev_wrapped_to_next = false;
@@ -324,26 +431,80 @@ pub(crate) fn extract(range: Range, lines: &[(Anchor, CopyLine)]) -> Option<Stri
         }
         let is_start = compare_lines(at, range.start.at).is_eq();
         let is_end = compare_lines(at, range.end.at).is_eq();
+        let card = line.card.as_ref();
 
-        let wrapped_from_prev = line
-            .source
-            .as_ref()
-            .is_some_and(|src| src.wrapped_from_prev);
+        // A selection inside a diff's left half is of the old side.
+        let left = card
+            .and_then(|card| card.old.as_ref())
+            .filter(|(divider, _)| {
+                old || (range.start.at.row == range.end.at.row
+                    && range.start.column < *divider
+                    && range.end.column < *divider)
+            });
+        let source = match left {
+            Some((_, source)) => {
+                if source.is_none() {
+                    continue;
+                }
+                source.as_ref()
+            }
+            None => {
+                match card.map(|card| card.show) {
+                    Some(Show::Never) => continue,
+                    Some(Show::Status) if !(is_start && is_end) => continue,
+                    Some(Show::Old) if !old => continue,
+                    Some(Show::New) if old => continue,
+                    _ => {}
+                }
+                line.source.as_ref()
+            }
+        };
 
+        // A selection of a card's status alone, or one that starts past a
+        // card line's text, has none of that text.
+        let from = if is_start { range.start.column } else { 0 };
+        if let Some(card) = card {
+            let past = is_start && from >= card.region.1.max(card.region.0 + 1)
+                || card.show == Show::Status;
+            if past && !is_end {
+                continue;
+            }
+            if past && (from >= card.status.0 || card.show == Show::Status) {
+                if let Some((from, to)) = line_columns(range, at, &line.visual) {
+                    let sliced =
+                        slice_cells(&line.visual, from.max(card.status.0), to.min(card.status.1));
+                    push_safe_text(&mut out, sliced.trim());
+                }
+                continue;
+            }
+        }
+
+        let wrapped_from_prev = source.is_some_and(|src| src.wrapped_from_prev);
         if has_prev && !(wrapped_from_prev && prev_wrapped_to_next) {
             out.push('\n');
         }
         has_prev = true;
 
-        match &line.source {
-            Some(src) => {
+        match (source, card) {
+            (Some(src), _) => {
                 slice_source_line(src, &line.visual, range, is_start, is_end, &mut out);
                 prev_wrapped_to_next = src.wrapped_to_next;
             }
-            None => {
+            (None, card) => {
                 if let Some((from, to)) = line_columns(range, at, &line.visual) {
-                    let sliced = slice_cells(&line.visual, from, to);
-                    push_safe_text(&mut out, sliced.trim_end_matches(' '));
+                    let (from, to) = match card {
+                        Some(card) => (from.max(card.region.0), to.min(card.region.1)),
+                        None => (from, to),
+                    };
+                    match card.and_then(|card| card.literal.as_deref()) {
+                        Some(literal) if from < to => push_safe_text(&mut out, literal),
+                        Some(_) => {}
+                        None if from < to => {
+                            let sliced = slice_cells(&line.visual, from, to);
+                            push_safe_text(&mut out, sliced.trim_end_matches(' '));
+                        }
+                        None => {}
+                    }
                 }
                 prev_wrapped_to_next = false;
             }

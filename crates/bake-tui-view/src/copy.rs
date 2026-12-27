@@ -1,5 +1,7 @@
 //! The preview's English product text, in one place.
 
+use crate::dialog::DialogKeys;
+
 pub const TITLE: &str = "Bake";
 pub const INTRO: &[&str] = &[
     "Try the native composer and the sample tasks. Models and tools are not connected yet.",
@@ -45,20 +47,24 @@ pub const PLACEHOLDER_INSPECTING: &[&str] = &["Read-only · Esc returns to the t
 pub const PLACEHOLDER_SEP: &str = " · ";
 pub const HINT_SEND: &str = "Enter sends";
 pub const HINT_INTERRUPT: &str = "Esc interrupts";
-pub const HINT_APPROVAL: &str = "Esc cancels request";
+pub const HINT_APPROVAL: &str = "Esc cancel";
 pub const PLACEHOLDER_DIALOG: &[&str] = &["Answer the dialog above"];
-pub const HINT_DIALOG: &str = "Esc cancels";
+pub const HINT_DIALOG: &str = "Esc cancel";
 pub const PLACEHOLDER_PREPARING: &[&str] = &["Preparing…"];
 pub const HINT_PREPARING: &str = "Preparing…";
-/// The keys of a list dialog, with and without its save key, and their
-/// short forms for a narrow sheet.
-pub const DIALOG_LIST_KEYS: &str = "↑↓ choose · Enter select · Esc cancel";
-pub const DIALOG_LIST_SAVE_KEYS: &str =
-    "↑↓ choose · Enter select · Ctrl+S to set as default · Esc cancel";
-pub const DIALOG_LIST_KEYS_SHORT: &str = "↑↓ · Enter · Esc";
-pub const DIALOG_LIST_SAVE_KEYS_SHORT: &str = "↑↓ · Enter · ^S save · Esc";
-/// The keys a sheet too narrow for the others still names.
-pub const DIALOG_KEYS_TINY: &str = "↵ · Esc";
+/// The keys of a list dialog, with and without its save key. Every sheet
+/// and the approval panel name their keys as [`DialogKeys`] orders and
+/// shortens them.
+pub const DIALOG_LIST_KEYS: DialogKeys = DialogKeys {
+    arrows: Some("move"),
+    act: Some(("Enter", "select")),
+    extra: None,
+    cancel: ("Esc", "cancel"),
+};
+pub const DIALOG_LIST_SAVE_KEYS: DialogKeys = DialogKeys {
+    extra: Some(("^S", "save as default")),
+    ..DIALOG_LIST_KEYS
+};
 /// A question dialog's chrome and keys.
 pub const DIALOG_QUESTION_TITLE: &str = "Question";
 pub const DIALOG_QUESTION_PROGRESS: &str = "Question {index} of {count}";
@@ -68,14 +74,22 @@ pub const DIALOG_QUESTION_OTHER: &str = "Other:";
 pub const DIALOG_QUESTION_OTHER_HINT: &str = "type an answer…";
 pub const DIALOG_QUESTION_DONE: &str = "Done";
 pub const DIALOG_QUESTION_CHOSEN: &str = "{count} chosen";
-pub const DIALOG_QUESTION_KEYS: &str = "↑↓ move · 1-9 choose · Enter select · Esc decline";
-pub const DIALOG_QUESTION_KEYS_MED: &str = "↑↓ · 1-9 · Enter select · Esc decline";
-pub const DIALOG_QUESTION_KEYS_SHORT: &str = "↑↓ · Enter · Esc decline";
-pub const DIALOG_QUESTION_MULTI_KEYS: &str =
-    "↑↓ move · 1-9/Space toggle · Enter done · Esc decline";
-pub const DIALOG_QUESTION_MULTI_KEYS_MED: &str = "↑↓ · Space toggle · Enter done · Esc decline";
-pub const DIALOG_QUESTION_MULTI_KEYS_SHORT: &str = "Space toggle · Enter done · Esc decline";
-pub const DIALOG_QUESTION_MULTI_KEYS_NARROW: &str = "Space · Enter · Esc decline";
+/// Esc declines the questions, which the model is told, so its key does not
+/// say `cancel`.
+pub const DIALOG_QUESTION_KEYS: DialogKeys = DialogKeys {
+    act: Some(("Enter/1-9", "select")),
+    ..DIALOG_QUESTION_TYPED_KEYS
+};
+pub const DIALOG_QUESTION_MULTI_KEYS: DialogKeys = DialogKeys {
+    act: Some(("Enter", "submit")),
+    extra: Some(("Space/1-9", "toggle")),
+    ..DIALOG_QUESTION_TYPED_KEYS
+};
+/// The keys of a question with no options, only its `Other` row.
+pub const DIALOG_QUESTION_TYPED_KEYS: DialogKeys = DialogKeys {
+    cancel: ("Esc", "decline"),
+    ..DIALOG_LIST_KEYS
+};
 /// What an empty filter row says.
 pub const DIALOG_FILTER: &str = "Type to filter";
 pub const DIALOG_NO_MATCH: &str = "No matching choices";
@@ -87,7 +101,7 @@ pub const SESSION_SEARCH_STATE: &str = "^S sort: {order} · ^N named: {named}";
 pub const SESSION_SEARCH_RECENT: &str = "Recent";
 pub const SESSION_SEARCH_RELEVANCE: &str = "Relevance";
 pub const SESSION_SEARCH_NO_MATCH: &str = "No matching sessions";
-pub const SESSION_SEARCH_NO_NAMED: &str = "No named sessions · ^N shows all";
+pub const SESSION_SEARCH_NO_NAMED: &str = "No named sessions · ^N show all";
 /// Why a `re:` query matches nothing: none given, or `{reason}` the
 /// pattern was refused.
 pub const SESSION_SEARCH_EMPTY_REGEX: &str = "Empty regex: type a pattern after re:";
@@ -96,20 +110,38 @@ pub const SESSION_SEARCH_INVALID_REGEX: &str = "Invalid regex: {reason}";
 pub const DIALOG_CURRENT: &str = "Current";
 /// After the count of rows a scrolled list hides above or below.
 pub const DIALOG_MORE: &str = "more";
-/// A field's keys, `{action}` what Enter does ([`DIALOG_FIELD_ACTION`]
-/// unless the field names another), and where they do not fit.
-pub const DIALOG_FIELD_KEYS: &str = "Enter {action} · ^U clear · Esc cancel";
-pub const DIALOG_FIELD_KEYS_SHORT: &str = "Enter {action} · Esc cancel";
+/// A field's keys; Enter does [`DIALOG_FIELD_ACTION`] unless the field
+/// names another action.
+pub const DIALOG_FIELD_KEYS: DialogKeys = DialogKeys {
+    arrows: None,
+    act: Some(("Enter", DIALOG_FIELD_ACTION)),
+    extra: Some(("^U", "clear")),
+    cancel: ("Esc", "cancel"),
+};
 pub const DIALOG_FIELD_ACTION: &str = "continue";
 /// A field's place in a run of fields, drawn at its title's right.
 pub const DIALOG_FIELD_STEP: &str = "Step {index} of {count}";
 /// The keys of an information sheet, when it scrolls and when it fits.
-pub const DIALOG_INFO_SCROLL_KEYS: &str = "↑↓ scroll · Enter or Esc close";
-pub const DIALOG_INFO_KEYS: &str = "Enter or Esc close";
-pub const DIALOG_WAITING: &str = "Working… · Esc cancels";
-/// The footer of a field whose answer is worked on, `{working}` what the
-/// field says is happening, such as [`LOGIN_CHECKING_KEY`].
-pub const DIALOG_WORKING: &str = "{working} · Esc cancels";
+pub const DIALOG_INFO_SCROLL_KEYS: DialogKeys = DialogKeys {
+    arrows: Some("scroll"),
+    ..DIALOG_INFO_KEYS
+};
+pub const DIALOG_INFO_KEYS: DialogKeys = DialogKeys {
+    arrows: None,
+    act: None,
+    extra: None,
+    cancel: ("Enter/Esc", "close"),
+};
+/// Before the only key left while an answer is worked on, unless its field
+/// says what is happening, such as [`LOGIN_CHECKING_KEY`], and while a
+/// sheet or an approval waits for the keyboard; and that key.
+pub const DIALOG_WAITING: &str = "Working…";
+pub const DIALOG_PREPARING: &str = "Preparing…";
+pub const DIALOG_WAITING_KEYS: DialogKeys = DialogKeys {
+    arrows: None,
+    act: None,
+    ..DIALOG_LIST_KEYS
+};
 /// The CLIProxyAPI sign-in: what its address field shows while empty,
 /// `{url}` the address an empty answer uses; what its key field shows
 /// while empty; what Enter does on the last step; and the key field's
@@ -118,7 +150,6 @@ pub const LOGIN_URL_PLACEHOLDER: &str = "{url} · Enter to use";
 pub const LOGIN_KEY_PLACEHOLDER: &str = "Paste the key";
 pub const LOGIN_SIGN_IN: &str = "sign in";
 pub const LOGIN_CHECKING_KEY: &str = "Checking the key with the proxy…";
-pub const DIALOG_PREPARING: &str = "Preparing… · Esc cancels";
 pub const DRAFT_KEPT: &str = "draft kept · Esc returns";
 /// Pi's branch-summary prompt after a `/tree` target is chosen
 /// (`interactive-mode.ts` `showTreeSelector`): its title, its three
@@ -376,7 +407,7 @@ pub const DRAFT_LIMIT: &str = "Draft limit reached; the rest of the input was no
 /// ([`crate::tasks`]): the standing row's and the bar's label, live and in
 /// the preview; the key that opens the tray, at the standing row's right;
 /// the list's group labels and their notes; the bar's keys in the list, in
-/// a shell, and in an agent's ledger; and the running count's word.
+/// a shell, and in an agent's ledger.
 pub const TASKS: &str = "Tasks";
 pub const SAMPLE_TASKS: &str = "Sample tasks";
 pub const TASKS_KEY: &str = "Ctrl+G";
@@ -388,15 +419,21 @@ pub const TASKS_LIST_KEYS: &str = "↑↓ select · Enter open · x stop · Esc 
 pub const TASKS_LIST_KEYS_SHORT: &str = "↑↓ · Enter · x · Esc";
 pub const TASKS_SHELL_KEYS: &str = "↑↓ PgUp/PgDn scroll · x stop · Esc back";
 pub const TASKS_LEDGER_KEYS: &str = "Esc back";
-/// One spawned agent's transcript ([`crate::crew::transcript`]): the bar's
-/// label and keys, what shows before it is read and while it is empty, and
-/// Ctrl+X without a spawned agent.
+/// The spawned agents ([`crate::crew`]): the panel's and the bar's label,
+/// the key that opens a transcript, at the panel's right, the transcript's
+/// keys, what it shows before it is read and while it is empty, and Ctrl+X
+/// without a spawned agent.
 pub const CREW: &str = "Crew";
+pub const CREW_KEY: &str = "Ctrl+X";
 pub const CREW_KEYS: &str = "↑↓ PgUp/PgDn scroll · ←→ agent · Esc back";
 pub const CREW_LOADING: &str = "Reading its session…";
 pub const CREW_EMPTY: &str = "Nothing in its session yet.";
 pub const NO_CREW: &str = "No spawned agents. With telecom on, /spawn <task> starts one.";
+/// What the tasks row and the crew panel count by, beside a subagent's
+/// words below ([`crate::tasks::Phase`]).
 pub const TASK_RUNNING: &str = "running";
+pub const TASK_ASKING: &str = "asking";
+pub const TASK_QUEUED: &str = "queued";
 /// Each background shell's state words.
 pub const JOB_RUNNING: &str = "running";
 pub const JOB_STOPPING: &str = "stopping";
@@ -409,10 +446,10 @@ pub const JOB_EARLIER: &str = "earlier";
 pub const JOB_NO_OUTPUT: &str = "No output yet.";
 /// Shown while a first Ctrl+C is armed.
 pub const QUIT: &str = "Press Ctrl-C again to quit";
-/// A subagent's state words, which the tasks row counts by: how its last
-/// run ended, then whether it is resident.
+/// A subagent's state words, which the tasks row and the crew panel count
+/// by: how its last run ended, then whether it is resident.
 pub const AGENT_STARTING: &str = "starting";
-pub const AGENT_WORKING: &str = "working";
+pub const AGENT_WORKING: &str = "running";
 pub const AGENT_IDLE: &str = "idle";
 pub const AGENT_SAVED: &str = "saved";
 pub const AGENT_UNREADABLE: &str = "unreadable";
@@ -425,10 +462,21 @@ pub const LEDGER_STATE: &str = "State";
 pub const LEDGER_MODEL: &str = "Model";
 pub const LEDGER_FILE: &str = "File";
 pub const LEDGER_LAST: &str = "Last";
+/// What the session's tools may do, on the status line: its sandbox mode in
+/// a word or two.
+pub const ACCESS_READ_ONLY: &str = "read-only";
+pub const ACCESS_WORKSPACE_WRITE: &str = "workspace-write";
+pub const ACCESS_FULL: &str = "full access";
 /// The status line's model field while no model is selected, and the dim
 /// label before the context reading.
 pub const NO_MODEL_FIELD: &str = "no model";
 pub const CONTEXT: &str = "ctx";
+/// The tag of the transcript's update notice and the status line's label
+/// before the waiting release; and the notice, `{latest}` the published
+/// version and `{installed}` this one.
+pub const UPDATE: &str = "update";
+pub const UPDATE_NOTICE: &str =
+    "Bake {latest} is out; you have {installed}. Run `bake update`, then start Bake again.";
 /// The dim label before the status line's prompt-cache reading.
 pub const CACHE: &str = "cache";
 /// The dim label before the status line's automatic-compaction point, and
@@ -443,11 +491,9 @@ pub const COMPLETED: &str = "Completed";
 pub const COMPACTED: &str = "Compacted";
 pub const INTERRUPTED: &str = "Interrupted";
 /// The approval panel's words: its title, before the tool's name; the heading
-/// over the call's arguments; its keys, with `y` choosing and Enter
-/// confirming, and the cancel key; the line once `y` has chosen; the scroll
-/// keys; and the line shown until the request is armed and keys can answer
-/// it. Between the tool and the access it asks for: `bash wants to run
-/// outside the sandbox`.
+/// over the call's arguments; its keys and those of the note `n` types; and
+/// the keys that scroll a long detail. Between the tool and the access it
+/// asks for: `bash wants to run outside the sandbox`.
 pub const APPROVAL_WANTS: &str = "wants to";
 /// After the tool, for a call a hook asked to confirm.
 pub const APPROVAL_CONFIRM_TITLE: &str = "needs your confirmation";
@@ -465,11 +511,14 @@ pub const APPROVAL_DENY: &str = "Deny";
 pub const APPROVAL_DENY_HINT: &str = "add a note if you like";
 /// Over the note `n` types.
 pub const APPROVAL_NOTE: &str = "Deny · note to the model (optional)";
-pub const APPROVAL_KEYS: &str = "↑↓ choose · Enter confirms · Esc cancels";
-pub const APPROVAL_KEYS_ASCII: &str = "Up/Down choose · Enter confirms · Esc cancels";
-pub const APPROVAL_NOTE_KEYS: &str = "Enter denies · Esc goes back";
-pub const APPROVAL_SCROLL: &str = "PgUp/PgDn";
-pub const APPROVAL_PREPARING: &str = "Preparing approval… · Esc cancels";
+pub const APPROVAL_KEYS: DialogKeys = DIALOG_LIST_KEYS;
+pub const APPROVAL_NOTE_KEYS: DialogKeys = DialogKeys {
+    arrows: None,
+    act: Some(("Enter", "deny")),
+    extra: None,
+    cancel: ("Esc", "back"),
+};
+pub const APPROVAL_SCROLL: &str = "PgUp/PgDn scroll";
 /// Why a key or paste did not answer the waiting approval.
 pub const APPROVAL_KEYS_ONLY: &str = "To answer, choose with ↑↓ or Y, A, F, or N, then press Enter, each key on its own once the request shows; Esc cancels";
 /// Why Enter did not answer the waiting approval.

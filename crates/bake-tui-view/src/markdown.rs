@@ -37,10 +37,38 @@ pub fn present(text: &str, width: usize, look: Look) -> Vec<Line<'static>> {
     present_with_copy(text, width, look, None)
 }
 
-fn push_visual(copy: &mut Option<&mut Vec<CopyLine>>, lines: &[Line<'static>]) {
+/// Records `lines` as drawn after the rail, their glyphs as
+/// [`plain_glyphs`] gives them.
+fn push_visual(copy: &mut Option<&mut Vec<CopyLine>>, lines: &[Line<'static>], look: Look) {
     if let Some(copy) = copy.as_deref_mut() {
-        copy.extend(lines.iter().map(|line| CopyLine::visual(line.to_string())));
+        copy.extend(
+            lines
+                .iter()
+                .map(|line| CopyLine::region(plain_glyphs(line, look), (RAIL, line.width()), None)),
+        );
     }
+}
+
+/// `line`'s text with the glyphs drawn for Markdown's marks as the marks
+/// themselves, a cell each: `-` for a bullet, `>` for a quote's bar, `|` and
+/// `-` for a table's lines, and `[x]` for a checked box. Only whole spans
+/// drawn as marks change, so the same character in the text stays.
+fn plain_glyphs(line: &Line<'static>, look: Look) -> String {
+    let colours = palette(look);
+    line.spans
+        .iter()
+        .map(|span| match span.content.as_ref() {
+            "•" | "◦" | "▪" if span.style == colours.marker => "-".to_owned(),
+            "[✓]" if span.style == colours.done => "[x]".to_owned(),
+            "│ " if span.style == colours.quote => "> ".to_owned(),
+            text if span.style == colours.border
+                && text.chars().all(|c| matches!(c, '─' | '┼' | '│' | ' ')) =>
+            {
+                text.replace('─', "-").replace(['┼', '│'], "|")
+            }
+            text => text.to_owned(),
+        })
+        .collect()
 }
 
 /// [`present`] that also records per-line [`CopyLine`] source metadata when
@@ -69,7 +97,7 @@ pub(crate) fn present_with_copy(
         }
         if gap {
             let blank = Line::default();
-            push_visual(&mut copy, std::slice::from_ref(&blank));
+            push_visual(&mut copy, std::slice::from_ref(&blank), look);
             out.push(blank);
             gap = false;
         }
@@ -105,18 +133,19 @@ pub(crate) fn present_with_copy(
         }
         if let Some(rows) = table_rows(&lines[i..]) {
             let block = table(&lines[i..i + rows], width, look);
-            push_visual(&mut copy, &block);
+            push_visual(&mut copy, &block, look);
             out.extend(block);
             i += rows;
             continue;
         }
-        out.extend(block_line_with_copy(
-            raw_lines[i],
-            line,
-            width,
-            look,
-            copy.as_deref_mut(),
-        ));
+        let copied = copy.as_ref().map_or(0, |copy| copy.len());
+        let block = block_line_with_copy(raw_lines[i], line, width, look, copy.as_deref_mut());
+        if let Some(copy) = copy.as_deref_mut() {
+            for (entry, line) in copy[copied..].iter_mut().zip(&block) {
+                entry.visual = plain_glyphs(line, look);
+            }
+        }
+        out.extend(block);
         i += 1;
     }
     if out.is_empty() {
@@ -132,6 +161,7 @@ pub(crate) fn present_with_copy(
                     wrapped_from_prev: false,
                     wrapped_to_next: false,
                 }),
+                card: None,
             });
         }
         out.push(empty);
@@ -247,7 +277,10 @@ fn block_line_with_copy(
                 transcript::pad(RAIL),
                 Span::styled(marks.rule.repeat(cells), colours.border),
             ]);
-            push_visual(&mut copy, std::slice::from_ref(&ruled));
+            if let Some(copy) = copy {
+                let region = (RAIL, ruled.width());
+                copy.push(CopyLine::region(ruled.to_string(), region, Some("---")));
+            }
             return vec![ruled];
         }
     }
@@ -562,7 +595,13 @@ fn mermaid_fence_with_copy(
     let (width, rail) = bounds;
     match drawing {
         Drawing::Diagram(diagram) => {
-            push_visual(&mut copy, &diagram);
+            if let Some(copy) = copy.as_deref_mut() {
+                copy.extend(
+                    diagram
+                        .iter()
+                        .map(|line| CopyLine::visual(line.to_string())),
+                );
+            }
             diagram
         }
         Drawing::Source(reason) => {
@@ -610,7 +649,9 @@ fn code_block_with_copy(
         ));
     }
     let top_line = Line::from(top);
-    push_visual(&mut copy, std::slice::from_ref(&top_line));
+    if let Some(copy) = copy.as_deref_mut() {
+        copy.push(CopyLine::decoration(top_line.to_string()));
+    }
     let mut lines = vec![top_line];
     let lang = fence_lang(info);
     let mut carry = Carry::default();
@@ -641,7 +682,9 @@ fn code_block_with_copy(
         transcript::pad(rail),
         Span::styled(marks.code_bottom, colours.border),
     ]);
-    push_visual(&mut copy, std::slice::from_ref(&bottom_line));
+    if let Some(copy) = copy {
+        copy.push(CopyLine::decoration(bottom_line.to_string()));
+    }
     lines.push(bottom_line);
     lines
 }

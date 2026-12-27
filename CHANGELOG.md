@@ -4,6 +4,14 @@ Notable changes to Bake. `bake` compiles this file in, and `/changelog` shows it
 
 ## [Unreleased]
 
+- **Copied text is clean.** On Windows and WSL, copied text no longer starts with an invisible character (U+FEFF), which `clip.exe` left there: Bake now sets the clipboard through PowerShell, so every script and emoji arrives as it was. Copying from a tool card gives the command, output, or code alone, without the box, state marks, line numbers, or padding, with its tabs kept and wrapped lines joined; an edit copies its new lines, or its old ones when only those are selected. Bullets, quote bars, and table lines in answers copy as `-`, `>`, and `|`, and code fences and the rule between turns are left out (`bake docs cli`).
+- **Tool cards line up.** Every tool call's box is as wide as the transcript, so right edges form one line instead of following each call's text, and a call's status, such as `exit 0` or `+1 -1`, sits at the right end of its top edge.
+- **What a turn is doing sits on the composer.** The composer's top edge shows the work, its phase, and its time, then how the turn ended until the next prompt. It stays visible while you scroll back, and the transcript gets its two rows back.
+- **The status line shows the session's access.** `read-only`, `workspace-write`, or a red `full access` follows the model and changes as you switch, the directory and branch sit at the right, and a rule separates the context, token totals, and cache.
+- **A waiting update stays in view.** When a newer release is published, the status line shows it, such as `update 0.4.15`, for the whole session; the notice under the header, which scrolls away, is shorter and says to start Bake again after `bake update` (`bake docs update`).
+- **Running work shows without opening the tray.** The row under the composer lists up to three running subagents and shells, with what each is doing and its time, and names the last failure once nothing runs. The crew panel and the tasks use the same words, marks, and layout (`bake docs cli`, `bake docs team`).
+- **One look for approvals, questions, and lists.** Approvals, questions, and the sheets behind `/model`, `/resume`, `/settings`, `/login`, and `/mcp` share one frame up to 100 columns wide, with the title and position in its top edge, the keys in its bottom edge, and the same selection. An approval's tool and requested access are never cut: a terminal too small to show them takes no answer until it is larger (`bake docs permissions`).
+
 ## [0.4.14] - 2026-12-27
 
 Bake 0.4.14 adds stateless MCP `2026-07-28`, `codemode` MCP exposure, `/mcp`, and provider, code mode, tool, compaction, and `/tree` fixes from Pi v1.12.0.

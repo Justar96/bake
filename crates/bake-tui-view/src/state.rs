@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use crate::activity::{self, Tones};
-use crate::agents::{Agent, AgentState};
+use crate::agents::{self, Agent, AgentState};
 use crate::completion::{self, Command, Entry};
 use crate::composer::ComposerWindow;
 use crate::dialog::{Dialog, DialogAnswer};
@@ -414,7 +414,7 @@ pub enum ActivityKind {
     Compaction,
 }
 
-/// What the activity line under the transcript shows and the composer mode
+/// What the activity on the composer's top edge shows and the composer mode
 /// it puts the session in: a turn the runtime is running, or a Ctrl+T
 /// sample, which nothing runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,7 +440,7 @@ pub enum Outcome {
     Failed,
 }
 
-/// The activity line's words about the last turn, held until the next starts.
+/// The activity's words about the last turn, held until the next starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TurnSummary {
     pub outcome: Outcome,
@@ -459,6 +459,8 @@ pub struct State {
     /// The subagents the runtime reported ([`RuntimeUpdate::Agents`]), in
     /// start order: a live session's, or the preview fixture's samples.
     pub agents: Vec<Agent>,
+    /// When `agents` was reported, which running clocks go on from.
+    pub agents_at: Duration,
     /// The spawned agents the runtime reported ([`RuntimeUpdate::Crew`]),
     /// drawn above the composer.
     pub crew: Vec<crate::crew::CrewMember>,
@@ -480,6 +482,9 @@ pub struct State {
     /// the standing row can name the newest running task across both
     /// kinds, whose start times the runtime does not report alike.
     seen: Vec<TaskId>,
+    /// The tasks that stand failed, in the order their failures were
+    /// reported, so the standing row can name the last one.
+    failed: Vec<TaskId>,
     pub notice: Option<Notice>,
     pub activity: Option<Activity>,
     /// The runtime's turn a compaction interrupted, shown again when the
@@ -656,6 +661,7 @@ impl State {
             draft: Draft::default(),
             focus: Focus::Composer,
             agents: Vec::new(),
+            agents_at: Duration::ZERO,
             crew: Vec::new(),
             crew_at: Duration::ZERO,
             crew_viewed: None,
@@ -664,6 +670,7 @@ impl State {
             crew_most: 0,
             selected: None,
             seen: Vec::new(),
+            failed: Vec::new(),
             notice: None,
             activity: None,
             compacting_over: None,
@@ -1099,16 +1106,34 @@ impl State {
         }
     }
 
-    /// The running task the runtime reported last, which the standing row
-    /// names.
-    pub fn newest_running(&self) -> Option<Task<'_>> {
+    /// The running tasks, the one the runtime reported last first.
+    pub fn running_tasks(&self) -> Vec<Task<'_>> {
         let tasks = self.tasks();
-        self.seen.iter().rev().find_map(|id| {
-            tasks
-                .iter()
-                .copied()
-                .find(|task| task.is(id) && task.phase() == Phase::Running)
-        })
+        self.seen
+            .iter()
+            .rev()
+            .filter_map(|id| {
+                tasks
+                    .iter()
+                    .copied()
+                    .find(|task| task.is(id) && task.phase() == Phase::Running)
+            })
+            .collect()
+    }
+
+    /// The task that failed last, among those that stand failed.
+    pub fn last_failed(&self) -> Option<Task<'_>> {
+        let id = self.failed.last()?;
+        self.tasks().into_iter().find(|task| task.is(id))
+    }
+
+    /// The clock the tasks' times are read by.
+    pub fn task_clock(&self) -> tasks::Clock {
+        tasks::Clock {
+            now: self.now,
+            agents_at: self.agents_at,
+            jobs_at: self.jobs_at,
+        }
     }
 
     /// How long after [`State::now`] the screen next changes without input:
@@ -1131,7 +1156,7 @@ impl State {
             .map(|edge| edge.next.saturating_sub(self.now));
         let copied = self.copied.map(|(_, until)| until.saturating_sub(self.now));
         let tip = self.tips.and_then(|tips| tips.next_change(self.now));
-        // A running shell's clock turns each second wherever the tasks show.
+        // A running task's clock turns each second wherever the tasks show.
         // Bake: a running task's mark holds still; only the transcript's
         // running call pulses.
         let tasks_shown = self.tasks_row() || self.focus.in_tray();
@@ -1140,8 +1165,14 @@ impl State {
                 self.jobs
                     .iter()
                     .filter(|job| job.state.is_live())
-                    .map(|job| {
-                        let shown = jobs::elapsed(job, self.jobs_at, self.now);
+                    .map(|job| jobs::elapsed(job, self.jobs_at, self.now))
+                    .chain(
+                        self.agents
+                            .iter()
+                            .filter(|agent| agent.state == AgentState::Working)
+                            .filter_map(|agent| agents::elapsed(agent, self.agents_at, self.now)),
+                    )
+                    .map(|shown| {
                         Duration::from_secs(1)
                             - Duration::from_nanos(u64::from(shown.subsec_nanos()))
                     })
@@ -1347,6 +1378,7 @@ fn runtime(state: &mut State, update: RuntimeUpdate) {
         RuntimeUpdate::Pending(pending) => state.pending = pending,
         RuntimeUpdate::Agents(list) => {
             state.agents = list;
+            state.agents_at = state.now;
             tasks_changed(state);
         }
         RuntimeUpdate::Crew(list) => {
@@ -1435,9 +1467,11 @@ fn runtime(state: &mut State, update: RuntimeUpdate) {
             }
         }
         RuntimeUpdate::Mermaid(mode) => state.mermaid = mode,
+        RuntimeUpdate::UpdateAvailable(version) => state.status.update = Some(version),
         RuntimeUpdate::Status(status) => {
             state.status.model = status.model;
             state.status.thinking = status.thinking;
+            state.status.access = status.access;
             state.status.context = status.context;
             state.status.tokens = status.tokens;
             state.status.cache = status.cache;
@@ -2729,9 +2763,10 @@ fn inspect_key(state: &mut State, bound: Option<Action>) {
 }
 
 /// Follows a new report of the agents or the shells: records the tasks
-/// first reported now, newest last; closes an open agent or shell no
-/// longer listed, as after a new session, back to the list; and gives the
-/// keyboard back to the composer once nothing is listed.
+/// first reported now, newest last, and those that failed since; closes an
+/// open agent or shell no longer listed, as after a new session, back to
+/// the list; and gives the keyboard back to the composer once nothing is
+/// listed.
 fn tasks_changed(state: &mut State) {
     let listed: Vec<TaskId> = state.tasks().into_iter().map(Task::id).collect();
     state.seen.retain(|id| listed.contains(id));
@@ -2746,6 +2781,19 @@ fn tasks_changed(state: &mut State) {
     for id in reported {
         if !state.seen.contains(&id) {
             state.seen.push(id);
+        }
+    }
+    // A failure keeps its place until its task runs again or goes.
+    let failed: Vec<TaskId> = state
+        .tasks()
+        .into_iter()
+        .filter(|task| task.phase() == Phase::Failed)
+        .map(Task::id)
+        .collect();
+    state.failed.retain(|id| failed.contains(id));
+    for id in &state.seen {
+        if failed.contains(id) && !state.failed.contains(id) {
+            state.failed.push(id.clone());
         }
     }
     let shown = state
@@ -3153,6 +3201,7 @@ mod tests {
             state,
             route: Some("faux/faux-1".into()),
             detail: None,
+            elapsed: None,
             file: None,
         }
     }
@@ -3337,13 +3386,18 @@ mod tests {
         assert_eq!(chosen(&state), Some(TaskId::Shell("bash-2".into())));
     }
 
-    // The standing row names the running task the runtime reported last,
-    // of either kind.
+    // The standing row lists the running tasks of either kind, the one the
+    // runtime reported last first.
     #[test]
-    fn the_newest_running_task_is_the_last_reported() {
+    fn running_tasks_lead_with_the_last_reported() {
         use crate::jobs::JobState;
+        let ids = |state: &State| -> Vec<TaskId> {
+            state.running_tasks().into_iter().map(Task::id).collect()
+        };
+        let agent = || TaskId::Agent("a".into());
+        let shell = |id: &str| TaskId::Shell(id.into());
         let mut state = live();
-        assert_eq!(state.newest_running(), None);
+        assert_eq!(ids(&state), []);
         runtime(
             &mut state,
             RuntimeUpdate::Jobs(vec![shell_job("bash-1", JobState::Running)]),
@@ -3352,10 +3406,7 @@ mod tests {
             &mut state,
             RuntimeUpdate::Agents(vec![subagent("a", AgentState::Working)]),
         );
-        assert_eq!(
-            state.newest_running().map(Task::id),
-            Some(TaskId::Agent("a".into()))
-        );
+        assert_eq!(ids(&state), [agent(), shell("bash-1")]);
         runtime(
             &mut state,
             RuntimeUpdate::Jobs(vec![
@@ -3363,10 +3414,7 @@ mod tests {
                 shell_job("bash-2", JobState::Running),
             ]),
         );
-        assert_eq!(
-            state.newest_running().map(Task::id),
-            Some(TaskId::Shell("bash-2".into()))
-        );
+        assert_eq!(ids(&state), [shell("bash-2"), agent(), shell("bash-1")]);
         runtime(
             &mut state,
             RuntimeUpdate::Jobs(vec![
@@ -3374,10 +3422,57 @@ mod tests {
                 shell_job("bash-2", JobState::Completed(None)),
             ]),
         );
-        assert_eq!(
-            state.newest_running().map(Task::id),
-            Some(TaskId::Agent("a".into()))
+        assert_eq!(ids(&state), [agent(), shell("bash-1")]);
+    }
+
+    // The last failure is the one reported last, not the task started last,
+    // and a task that runs again no longer stands failed.
+    #[test]
+    fn the_last_failure_follows_the_order_of_failing() {
+        use crate::agents::Ended;
+        use crate::jobs::JobState;
+        let failed = || AgentState::Idle(Some(Ended::Failed));
+        let mut state = live();
+        let last = |state: &State| state.last_failed().map(Task::id);
+        runtime(
+            &mut state,
+            RuntimeUpdate::Agents(vec![subagent("a", AgentState::Working)]),
         );
+        runtime(
+            &mut state,
+            RuntimeUpdate::Jobs(vec![shell_job("bash-1", JobState::Failed(None))]),
+        );
+        assert_eq!(last(&state), Some(TaskId::Shell("bash-1".into())));
+        runtime(
+            &mut state,
+            RuntimeUpdate::Agents(vec![subagent("a", failed())]),
+        );
+        assert_eq!(last(&state), Some(TaskId::Agent("a".into())));
+        runtime(
+            &mut state,
+            RuntimeUpdate::Agents(vec![subagent("a", AgentState::Working)]),
+        );
+        assert_eq!(last(&state), Some(TaskId::Shell("bash-1".into())));
+        runtime(&mut state, RuntimeUpdate::Jobs(Vec::new()));
+        assert_eq!(last(&state), None);
+    }
+
+    // A working agent's clock wakes the screen as a shell's does; one the
+    // runtime gave no time for shows none, so it wakes nothing.
+    #[test]
+    fn a_working_agent_with_a_time_wakes_the_screen_each_second() {
+        let mut state = live();
+        update(&mut state, Msg::Tick(Duration::from_millis(400)));
+        let mut agent = subagent("a", AgentState::Working);
+        runtime(&mut state, RuntimeUpdate::Agents(vec![agent.clone()]));
+        assert_eq!(state.next_change(), None);
+        agent.elapsed = Some(Duration::from_millis(1200));
+        runtime(&mut state, RuntimeUpdate::Agents(vec![agent.clone()]));
+        update(&mut state, Msg::Tick(Duration::from_millis(700)));
+        assert_eq!(state.next_change(), Some(Duration::from_millis(500)));
+        agent.state = AgentState::Idle(None);
+        runtime(&mut state, RuntimeUpdate::Agents(vec![agent]));
+        assert_eq!(state.next_change(), None);
     }
 
     /// Draws nothing, but takes the keyboard handoff a frame would start,
@@ -3911,6 +4006,7 @@ mod tests {
             RuntimeUpdate::Status(crate::runtime::SessionStatus {
                 model: Some("p/m".into()),
                 thinking: Some("high".into()),
+                access: Some(crate::status::Access::WorkspaceWrite),
                 context: None,
                 tokens: Some(crate::status::TokenTotals {
                     input: 12_000,
@@ -3925,6 +4021,10 @@ mod tests {
         assert_eq!(state.status.model.as_deref(), Some("p/m"));
         assert_eq!(state.status.tokens.map(|t| t.output), Some(3_400));
         assert_eq!(state.status.thinking.as_deref(), Some("high"));
+        assert_eq!(
+            state.status.access,
+            Some(crate::status::Access::WorkspaceWrite)
+        );
         assert_eq!(
             state.status.auto_compact,
             Some(crate::status::AutoCompact::Off)

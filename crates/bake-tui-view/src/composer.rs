@@ -1,5 +1,6 @@
 //! The composer box: horizontal geometry by width, the caret-following
-//! window, and the box's edges.
+//! window, and the box's edges, whose rules carry text: the activity at the
+//! top edge's left, and hidden-row counts and key hints near the right ends.
 //!
 //! Geometry depends only on the terminal width, so a change in height never
 //! rewraps the draft. The window keeps its position between frames and moves
@@ -118,16 +119,38 @@ pub enum Edge {
     Bottom,
 }
 
+/// Rule cells before the space that sets a lead off: the corner and one more,
+/// or the corner's alone where the box has no sides to spare them for.
+fn lead_margin(width: usize) -> usize {
+    if width >= usize::from(BOX_MIN_WIDTH) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Cells an edge `width` cells wide has for its lead beside `label`: what
+/// is left of the corners, the rule before the lead, a space on each side of
+/// it, and the label with a rule cell on each side.
+pub fn lead_room(width: u16, label: Option<&str>) -> usize {
+    let width = usize::from(width);
+    let label = label.map_or(0, |text| text.width() + 2 + 2);
+    width.saturating_sub(lead_margin(width) + 2 + 1 + label)
+}
+
 /// Draws one horizontal edge: corners when the box is `closed`, otherwise a
 /// plain rule. A `label`, such as a hidden-row count, sits near the right end
 /// with at least one rule cell on each side; one that does not fit is left
-/// out whole.
+/// out whole. A `lead`, the activity, sits at the left in its own styles, a
+/// space on each side of it, and comes first: the label goes when the two do
+/// not fit, and a lead wider than [`lead_room`] is left out.
 pub fn edge(
     buf: &mut Buffer,
     area: Rect,
     glyphs: &Glyphs,
     edge: Edge,
     closed: bool,
+    lead: Option<Line<'static>>,
     label: Option<&str>,
 ) {
     if area.is_empty() {
@@ -141,8 +164,19 @@ pub fn edge(
         (true, Edge::Bottom) => (glyphs.bottom_left, glyphs.bottom_right),
     };
     let width = usize::from(area.width);
-    let inner = width.saturating_sub(2);
+    let mut inner = width.saturating_sub(2);
     let mut spans = vec![Span::styled(left, style)];
+    let lead = lead
+        .map(|lead| (lead.width(), lead))
+        .filter(|(cells, _)| (1..=lead_room(area.width, None)).contains(cells));
+    if let Some((cells, lead)) = lead {
+        let margin = lead_margin(width) - 1;
+        spans.push(Span::styled(rule.repeat(margin), style));
+        spans.push(Span::raw(" "));
+        spans.extend(lead.spans);
+        spans.push(Span::raw(" "));
+        inner -= margin + 2 + cells;
+    }
     match label
         .map(|text| format!(" {text} "))
         .filter(|text| text.width() + 2 <= inner)
@@ -166,6 +200,10 @@ mod tests {
     use crate::frame::FrameStyle;
 
     fn drawn(width: u16, closed: bool, label: Option<&str>) -> String {
+        led(width, closed, None, label)
+    }
+
+    fn led(width: u16, closed: bool, lead: Option<&str>, label: Option<&str>) -> String {
         let area = Rect::new(0, 0, width, 1);
         let mut buf = Buffer::empty(area);
         edge(
@@ -174,6 +212,7 @@ mod tests {
             FrameStyle::Round.glyphs(),
             Edge::Top,
             closed,
+            lead.map(|text| Line::raw(text.to_owned())),
             label,
         );
         (0..width).map(|x| buf[(x, 0)].symbol()).collect()
@@ -235,5 +274,43 @@ mod tests {
         // Too narrow for the label: the rule is drawn whole.
         assert_eq!(drawn(12, true, Some("+2 above")), "╭──────────╮");
         assert_eq!(drawn(1, true, Some("x")), "╭");
+    }
+
+    #[test]
+    fn a_lead_takes_the_left_of_the_edge_and_outlasts_the_label() {
+        let both = |width, closed| led(width, closed, Some("Baking…"), Some("+2 above"));
+        assert_eq!(both(30, true), "╭─ Baking… ─────── +2 above ─╮");
+        assert_eq!(both(30, false), "── Baking… ─────── +2 above ──");
+        assert_eq!(both(24, true), "╭─ Baking… ─ +2 above ─╮");
+        assert_eq!(both(23, true), "╭─ Baking… ───────────╮");
+        // At the narrowest box the rule before it stays; under it, the lead
+        // takes that cell too.
+        assert_eq!(both(12, true), "╭─ Baking… ╮");
+        assert_eq!(both(11, false), "─ Baking… ─");
+        // One that does not fit is left to the caller to cut.
+        assert_eq!(both(10, false), "──────────");
+    }
+
+    // The room given for a lead is exact: a lead that fills it is drawn with
+    // the label asked for, and one cell more loses the label or itself.
+    #[test]
+    fn a_lead_fits_the_room_beside_the_label_exactly() {
+        for width in 0..60 {
+            for label in [None, Some("+2 above")] {
+                let room = lead_room(width, label);
+                if room == 0 {
+                    continue;
+                }
+                let text = "x".repeat(room);
+                let row = led(width, true, Some(&text), label);
+                assert_eq!(row.width(), usize::from(width));
+                assert!(row.contains(&format!(" {text} ")), "{width}: {row}");
+                assert_eq!(row.contains("+2 above"), label.is_some(), "{width}: {row}");
+                let over = led(width, true, Some(&format!("{text}x")), label);
+                assert_eq!(over.width(), usize::from(width));
+                assert!(!over.contains("+2 above"), "{width}: {over}");
+                assert!(over.ends_with('╮'), "{width}: {over}");
+            }
+        }
     }
 }

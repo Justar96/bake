@@ -1,25 +1,33 @@
 //! The status line's fields and the order they give way in as the row
 //! narrows.
 //!
-//! The line is minimal and takes two rows: `● nova  deepseek-v4-flash high
-//! ~/bake ⎇ main`, the session's state dot, its telecom callsign while it is
-//! in a team, in the callsign's own hue, the model and its thinking level,
-//! and the working directory with its git branch; and under the
-//! model, the readings: `ctx ~11% (15.2k/128k)`, the context window's
-//! occupancy, and `auto-compact 87%`, the share of the window past which
-//! automatic compaction starts, or `auto-compact off`; then the session's token totals (`↑12k ↓3.4k`) and its prompt
-//! cache (`cache 99% (R180k W2k)`), Pi's footer readings, when the user
-//! turns them on ([`lines`]). A reading the session does not have is left
-//! out, and without any the line keeps one row. Given one row only, the
-//! readings join it between the model and the location ([`line`]).
+//! The line is minimal and takes two rows. The first is what the session
+//! is, `● nova  deepseek-v4-flash high  workspace-write`: its state dot, its
+//! telecom callsign while it is in a team, in the callsign's own hue, the
+//! model and its thinking level, and what its tools may do ([`Access`]); and
+//! where it works, `~/bake ⎇ main`, the working directory with its git
+//! branch, which sits at the row's end while every field fits whole and
+//! follows the others once one has to give way.
+//!
+//! The second, under the model, is the readings, in up to three groups set
+//! apart by a rule: the context, `ctx ~11% (15.2k/128k)`, the window's
+//! occupancy, with `auto-compact 87%`, the share of the window past which
+//! automatic compaction starts, or `auto-compact off`; the session's token
+//! totals, `↑12k ↓3.4k`; and its prompt cache, `cache 99% (R180k W2k)`. The
+//! last two are Pi's footer readings, shown when the user turns them on
+//! ([`lines`]). A reading the session does not have is left out, and without
+//! any the line keeps one row. Given one row only, the readings join it
+//! between the access and the location, without the rules ([`line`]).
 //!
 //! The row is quiet: the model is in the terminal's foreground, everything
 //! else is dim, and colour comes from [`crate::palette`] only where it
 //! means something. The state dot follows the session ([`SessionState`]),
-//! with a distinct glyph for each state so it reads without colour. The
-//! gauge and the percentage warm from `ok` through `notice` and `warn` to
-//! `danger` as the context fills; the cache's share warms as it falls; a
-//! detached branch is a `notice`; the thinking levels take the cool scale.
+//! with a distinct glyph for each state so it reads without colour. Full
+//! access is `danger`, as the opening banner's tag for it is red, and the
+//! sandboxed modes are dim. The context's percentage warms through `notice`
+//! and `warn` to `danger` as the context fills; the cache's share warms as
+//! it falls; a detached branch is a `notice`; the thinking levels take the
+//! cool scale.
 //!
 //! The dot never gives way. The fields keep their order, and each gives
 //! way at its own rank, whole or to a shorter complete reading, never cut
@@ -34,14 +42,14 @@ use crate::copy;
 use crate::palette::Token;
 
 /// The order fields give way in, first to yield first, in tenths so half
-/// ranks stay exact. Only some fields exist in the
-/// preview; the rest keep their places for the fields that will.
+/// ranks stay exact. The preview shows only some of the fields.
 pub mod rank {
     pub const CONTEXT_ABSOLUTE: u16 = 10;
     pub const TOTALS: u16 = 20;
     pub const CONTEXT_MARK: u16 = 25;
+    /// Before the directory: the transcript named the release too.
+    pub const UPDATE: u16 = 28;
     pub const CWD: u16 = 30;
-    pub const UPDATE: u16 = 40;
     pub const GIT_COUNTS: u16 = 50;
     pub const AUTO_COMPACT: u16 = 55;
     pub const CACHE_HIT: u16 = 60;
@@ -49,6 +57,9 @@ pub mod rank {
     pub const BRANCH: u16 = 70;
     pub const CALLSIGN: u16 = 75;
     pub const THINKING: u16 = 80;
+    /// After the thinking level: what the tools may do outlasts every other
+    /// field of the first row but the model.
+    pub const ACCESS: u16 = 82;
     pub const CONTEXT_ABSOLUTE_WARM: u16 = 85;
     pub const MODEL: u16 = 90;
     pub const CONTEXT_ABSOLUTE_FULL: u16 = 95;
@@ -432,6 +443,37 @@ pub struct CacheReading {
     pub hit: Option<u64>,
 }
 
+/// What the session's tools may do: its standing sandbox mode, in the words
+/// [`Self::label`] gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Tools change nothing.
+    ReadOnly,
+    /// Tools change files in the workspace.
+    WorkspaceWrite,
+    /// No sandbox.
+    Full,
+}
+
+impl Access {
+    /// The mode in a plain word or two.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => copy::ACCESS_READ_ONLY,
+            Self::WorkspaceWrite => copy::ACCESS_WORKSPACE_WRITE,
+            Self::Full => copy::ACCESS_FULL,
+        }
+    }
+
+    /// Dim under a sandbox, `danger` without one.
+    pub const fn tone(self) -> Tone {
+        match self {
+            Self::ReadOnly | Self::WorkspaceWrite => Tone::Plain,
+            Self::Full => Tone::Ink(Token::Danger),
+        }
+    }
+}
+
 /// What the status line reports. Each reading is optional except the
 /// directory, which is empty when unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -440,6 +482,10 @@ pub struct StatusInput {
     /// Absent, the row says no model is selected.
     pub model: Option<String>,
     pub thinking: Option<String>,
+    /// What the session's tools may do now, shown after the model; `None`
+    /// when no session reports it, as in the preview. It gives way at
+    /// [`rank::ACCESS`], whole.
+    pub access: Option<Access>,
     pub context: Option<ContextUsage>,
     /// Shown when the user turns them on (`statusLine.tokens`).
     pub tokens: Option<TokenTotals>,
@@ -449,6 +495,9 @@ pub struct StatusInput {
     pub auto_compact: Option<AutoCompact>,
     /// The session's telecom callsign while it is in a team.
     pub callsign: Option<Callsign>,
+    /// A published release newer than the install, as the startup check
+    /// found it.
+    pub update: Option<String>,
     pub branch: Option<Branch>,
     /// The working directory, already shortened against home.
     pub cwd: String,
@@ -561,27 +610,54 @@ pub fn dot(state: SessionState, ascii: bool) -> Part {
 /// The status line as drawn in `room` cells: the state dot, which never
 /// gives way, a space, and the fields fitted to the rest, two cells apart.
 /// A field the rest cannot hold whole at its narrowest goes whole, from the
-/// end, rather than be cut.
+/// end, rather than be cut. The location sits at the row's end while every
+/// field fits whole.
 pub fn line(input: &StatusInput, state: SessionState, room: usize) -> Vec<Part> {
-    laid(dot(state, input.ascii), &fields(input), room)
+    laid(
+        dot(state, input.ascii),
+        &fields(input),
+        location_field(input).is_some(),
+        room,
+    )
 }
 
 /// The status line on two rows, each `room` cells: the state dot, the
-/// model, and the location; then, under the model, the readings. The
-/// second is empty when the session has no reading ([`has_readings`]).
+/// callsign, the model, the access, and, at the row's end while they all fit
+/// whole, the location; then, under the model, the readings in their groups.
+/// The second is empty when the session has no reading ([`has_readings`]).
 pub fn lines(input: &StatusInput, state: SessionState, room: usize) -> [Vec<Part>; 2] {
-    let mut head: Vec<Field> = input
-        .callsign
-        .as_ref()
-        .map(callsign_field)
-        .into_iter()
-        .collect();
-    head.push(model_field(input));
-    head.extend(location_field(input));
+    let mut head = session_fields(input);
+    let location = location_field(input);
+    let ends = location.is_some();
+    head.extend(location);
+    let mut readings = reading_fields(input);
+    // The context never gives way, so a group after it always has one
+    // before it for the rule to set it apart from.
+    if input.context.is_some() {
+        let own = usize::from(input.tokens.is_some())
+            + usize::from(input.cache.and_then(cache_field).is_some());
+        let first = readings.len() - own;
+        for field in &mut readings[first..] {
+            open_group(field, input.ascii);
+        }
+    }
     [
-        laid(dot(state, input.ascii), &head, room),
-        laid(Part::new(" ", Tone::Plain), &reading_fields(input), room),
+        laid(dot(state, input.ascii), &head, ends, room),
+        laid(Part::new(" ", Tone::Plain), &readings, false, room),
     ]
+}
+
+/// Puts a dim rule before every reading of `field`, which starts a group:
+/// `  │  ` between it and the field before it, wider than the gap within a
+/// group. The rule goes when the field does.
+fn open_group(field: &mut Field, ascii: bool) {
+    let rule = if ascii { "|" } else { "│" };
+    for form in &mut field.forms {
+        form.insert(
+            0,
+            Part::new(format!("{rule}{}", " ".repeat(FIELD_GAP)), Tone::Dim),
+        );
+    }
 }
 
 /// Whether the session has a reading for the second row: the context, or
@@ -591,9 +667,10 @@ pub fn has_readings(input: &StatusInput) -> bool {
 }
 
 /// `lead`, one cell, then `fields` fitted to the rest of `room`, two cells
-/// apart, the first a cell after `lead`. Nothing when there are no fields
+/// apart, the first a cell after `lead`; when `ends` and every field fits
+/// whole, the last ends the row instead. Nothing when there are no fields
 /// to draw and `lead` is only room.
-fn laid(lead: Part, fields: &[Field], room: usize) -> Vec<Part> {
+fn laid(lead: Part, fields: &[Field], ends: bool, room: usize) -> Vec<Part> {
     if room == 0 || (fields.is_empty() && lead.text.trim().is_empty()) {
         return Vec::new();
     }
@@ -603,19 +680,30 @@ fn laid(lead: Part, fields: &[Field], room: usize) -> Vec<Part> {
     while !fitted.is_empty() && fitted_width(&fitted) > rest {
         fitted.pop();
     }
+    let whole = fitted.len() == fields.len()
+        && fitted
+            .iter()
+            .zip(fields)
+            .all(|(fit, field)| fit.cut.is_none() && fit.parts == field.forms[0]);
+    let slack = if ends && whole {
+        rest.saturating_sub(fitted_width(&fitted))
+    } else {
+        0
+    };
     for (i, field) in fitted.iter().enumerate() {
-        let gap = if i == 0 { DOT_WIDTH - 1 } else { FIELD_GAP };
+        let mut gap = if i == 0 { DOT_WIDTH - 1 } else { FIELD_GAP };
+        if i + 1 == fitted.len() {
+            gap += slack;
+        }
         parts.push(Part::new(" ".repeat(gap), Tone::Plain));
         parts.extend(drawn(field));
     }
     parts
 }
 
-/// The status line's fields, in display order: the model with its thinking
-/// level, the context reading, the token totals and the cache when they
-/// are on, and the location, which is the working directory with the
-/// branch after it.
-pub fn fields(input: &StatusInput) -> Vec<Field> {
+/// What the session is, in display order: its callsign in a team, the model
+/// with its thinking level, its access, and an update that waits.
+fn session_fields(input: &StatusInput) -> Vec<Field> {
     let mut fields: Vec<Field> = input
         .callsign
         .as_ref()
@@ -623,6 +711,17 @@ pub fn fields(input: &StatusInput) -> Vec<Field> {
         .into_iter()
         .collect();
     fields.push(model_field(input));
+    fields.extend(input.access.map(access_field));
+    fields.extend(input.update.as_deref().map(update_field));
+    fields
+}
+
+/// The status line's fields, in display order: the callsign, the model with
+/// its thinking level, the access, the context reading, the token totals
+/// and the cache when they are on, and the location, which is the working
+/// directory with the branch after it.
+pub fn fields(input: &StatusInput) -> Vec<Field> {
+    let mut fields = session_fields(input);
     fields.extend(reading_fields(input));
     fields.extend(location_field(input));
     fields
@@ -692,6 +791,29 @@ fn model_field(input: &StatusInput) -> Field {
             rank: rank::MODEL,
             min: MODEL_MIN,
         }),
+    }
+}
+
+/// `full access`: what the session's tools may do, in the mode's tone.
+fn access_field(access: Access) -> Field {
+    Field {
+        forms: vec![vec![Part::new(access.label(), access.tone())]],
+        yields: vec![rank::ACCESS],
+        shrink: None,
+    }
+}
+
+/// `update 0.4.15`: a newer release waits. It stays for the session, since
+/// the notice that says how to install it scrolls away, and gives way before
+/// the directory does.
+fn update_field(version: &str) -> Field {
+    Field {
+        forms: vec![vec![
+            Part::new(format!("{} ", copy::UPDATE), Tone::Dim),
+            Part::new(version, Tone::Ink(Token::Notice)),
+        ]],
+        yields: vec![rank::UPDATE],
+        shrink: None,
     }
 }
 
@@ -992,7 +1114,7 @@ mod tests {
         // After its rank nothing gives way for it; a tail under its floor is left out.
         assert_eq!(row(&fields, 36), "model  cache hit 9%  ⎇ main +1");
         assert_eq!(row(&fields, 29), "model  cache hit 9%  ⎇ main");
-        // Something ranked later giving way frees cells the filler takes back.
+        // An update giving way frees cells the filler takes back.
         let update = [
             field(&["model"], &[]),
             field(&["update v0.2.0"], &[rank::UPDATE]),
@@ -1138,13 +1260,16 @@ mod tests {
         let head = |input: &StatusInput, room| lines(input, SessionState::Idle, room)[0].clone();
         assert_eq!(
             shown(&head(&input, 60)),
-            "○ nova  deepseek-v4-flash high  ~/bake ⎇ main"
+            format!(
+                "○ nova  deepseek-v4-flash high{}~/bake ⎇ main",
+                " ".repeat(17)
+            )
         );
         assert_eq!(head(&input, 60)[2].tone, Tone::Hue(200));
         assert_eq!(shown(&head(&input, 30)), "○ nova  deepseek-v4-flash high");
         assert_eq!(shown(&head(&input, 24)), "○ deepseek-v4-flash high");
         assert_eq!(
-            shown(&line(&input, SessionState::Idle, 120)),
+            shown(&line(&input, SessionState::Idle, 68)),
             "○ nova  deepseek-v4-flash high  ctx ~11% (15.2k/128k)  ~/bake ⎇ main"
         );
         // Hues come out as distinct colours, in range at every degree.
@@ -1210,18 +1335,21 @@ mod tests {
             hit: Some(99),
         });
         let [head, readings] = lines(&input, SessionState::Idle, 60);
-        assert_eq!(shown(&head), "○ deepseek-v4-flash high  ~/bake ⎇ main");
+        assert_eq!(
+            shown(&head),
+            format!("○ deepseek-v4-flash high{}~/bake ⎇ main", " ".repeat(23))
+        );
         assert_eq!(
             shown(&readings),
-            "  ctx ~11% (15.2k/128k)  cache 99% (R180k W2k)"
+            "  ctx ~11% (15.2k/128k)  │  cache 99% (R180k W2k)"
         );
         // Narrow, each row gives way on its own.
         let [head, readings] = lines(&input, SessionState::Idle, 30);
         assert_eq!(shown(&head), "○ deepseek-v4-flash high");
-        assert_eq!(shown(&readings), "  ctx ~11%  cache 99%");
+        assert_eq!(shown(&readings), "  ctx ~11%  │  cache 99%");
         assert!(has_readings(&input));
         assert_eq!(
-            shown(&line(&input, SessionState::Idle, 120)),
+            shown(&line(&input, SessionState::Idle, 85)),
             "○ deepseek-v4-flash high  ctx ~11% (15.2k/128k)  cache 99% (R180k W2k)  ~/bake ⎇ main"
         );
         input.context = None;
@@ -1229,6 +1357,134 @@ mod tests {
         assert!(!has_readings(&input));
         assert!(lines(&input, SessionState::Idle, 60)[1].is_empty());
         assert!(lines(&input, SessionState::Idle, 0)[0].is_empty());
+    }
+
+    // Bake: a rule sets the context, the totals, and the cache apart, wider
+    // than the gap within a group, and goes with the group it opens.
+    #[test]
+    fn a_rule_sets_the_reading_groups_apart() {
+        let readings = |input: &StatusInput, room| text(&lines(input, SessionState::Idle, room)[1]);
+        let mut input = full();
+        input.auto_compact = Some(AutoCompact::At(111_616));
+        input.tokens = Some(TokenTotals {
+            input: 12_000,
+            output: 3_400,
+        });
+        input.cache = Some(CacheReading {
+            read: 180_000,
+            write: 2_000,
+            hit: Some(99),
+        });
+        assert_eq!(
+            readings(&input, 100),
+            "  ctx ~11% (15.2k/128k)  auto-compact 87%  │  ↑12k ↓3.4k  │  cache 99% (R180k W2k)"
+        );
+        assert_eq!(
+            readings(&input, 76),
+            "  ctx ~11%  auto-compact 87%  │  ↑12k ↓3.4k  │  cache 99% (R180k W2k)"
+        );
+        assert_eq!(
+            readings(&input, 56),
+            "  ctx ~11%  compact 87%  │  cache 99%"
+        );
+        assert_eq!(readings(&input, 30), "  ctx ~11%  │  cache 99%");
+        assert_eq!(readings(&input, 16), "  ctx ~11%");
+        input.ascii = true;
+        assert!(readings(&input, 100).contains("87%  |  in 12k out 3.4k  |  cache"));
+        // With nothing before it, a group has nothing to be set apart from.
+        input.context = None;
+        assert!(!readings(&input, 100).contains('|'));
+    }
+
+    // Bake: the location ends the first row while every field fits whole,
+    // and follows the others as soon as one does not.
+    #[test]
+    fn the_location_ends_the_row_while_everything_fits() {
+        let input = full();
+        let head = |room| text(&lines(&input, SessionState::Idle, room)[0]);
+        // The dot, the model with its level, the gap, and the location.
+        let least = 2 + 22 + 2 + 13;
+        for room in least..120 {
+            let row = head(room);
+            assert_eq!(row.width(), room);
+            assert!(row.starts_with("○ deepseek-v4-flash high  "), "{row}");
+            assert!(row.ends_with("  ~/bake ⎇ main"), "{row}");
+        }
+        assert_eq!(head(least - 1), "○ deepseek-v4-flash high  ⎇ main");
+        // Without a location, nothing moves to the end.
+        let mut nowhere = full();
+        nowhere.cwd = String::new();
+        nowhere.branch = None;
+        assert_eq!(
+            text(&lines(&nowhere, SessionState::Idle, 80)[0]),
+            "○ deepseek-v4-flash high"
+        );
+    }
+
+    // Bake: the session's access follows the model in every mode, loud only
+    // without a sandbox, and gives way whole, after the thinking level.
+    #[test]
+    fn an_update_follows_the_access_and_gives_way_before_the_directory() {
+        let input = StatusInput {
+            access: Some(Access::WorkspaceWrite),
+            update: Some("0.4.15".into()),
+            ..full()
+        };
+        let head = |room| -> String {
+            let [head, _] = lines(&input, SessionState::Idle, room);
+            head.iter().map(|part| part.text.as_str()).collect()
+        };
+        assert_eq!(
+            head(80),
+            "○ deepseek-v4-flash high  workspace-write  update 0.4.15           ~/bake ⎇ main"
+        );
+        assert_eq!(
+            head(60),
+            "○ deepseek-v4-flash high  workspace-write  ~/bake ⎇ main"
+        );
+        let version = fields(&input)
+            .into_iter()
+            .flat_map(|field| field.forms[0].clone())
+            .find(|part| part.text == "0.4.15");
+        assert_eq!(version.map(|p| p.tone), Some(Tone::Ink(Token::Notice)));
+    }
+
+    #[test]
+    fn the_access_follows_the_model_and_outlasts_the_level() {
+        for (access, label, tone) in [
+            (Access::ReadOnly, "read-only", Tone::Plain),
+            (Access::WorkspaceWrite, "workspace-write", Tone::Plain),
+            (Access::Full, "full access", Tone::Ink(Token::Danger)),
+        ] {
+            let mut input = full();
+            input.access = Some(access);
+            input.callsign = Some(Callsign {
+                name: "nova".into(),
+                hue: 200,
+            });
+            let head = |room| lines(&input, SessionState::Idle, room)[0].clone();
+            assert!(head(100).contains(&Part::new(label, tone)), "{label}");
+            let model = format!("nova  deepseek-v4-flash high  {label}");
+            let row = text(&head(100));
+            assert!(row.starts_with(&format!("○ {model}  ")), "{row}");
+            assert!(row.ends_with("  ~/bake ⎇ main"), "{row}");
+            // The location, the callsign, and the level go before it does.
+            let cells = label.width();
+            assert_eq!(text(&head(2 + 28 + 2 + cells)), format!("○ {model}"));
+            assert_eq!(
+                text(&head(2 + 22 + 2 + cells)),
+                format!("○ deepseek-v4-flash high  {label}")
+            );
+            assert_eq!(
+                text(&head(2 + 17 + 2 + cells)),
+                format!("○ deepseek-v4-flash  {label}")
+            );
+            assert_eq!(text(&head(2 + 17 + 1 + cells)), "○ deepseek-v4-flash");
+            // One row holds it before the readings.
+            let one = line_text(&input, SessionState::Idle, 120);
+            assert!(one.contains(&format!("{label}  ctx ~11%")), "{one}");
+        }
+        assert!(!text(&lines(&full(), SessionState::Idle, 100)[0]).contains("access"));
     }
 
     #[test]
@@ -1476,7 +1732,7 @@ mod tests {
         }
         let input = full();
         assert_eq!(
-            line_text(&input, SessionState::Working, 80),
+            line_text(&input, SessionState::Working, 62),
             "● deepseek-v4-flash high  ctx ~11% (15.2k/128k)  ~/bake ⎇ main"
         );
         // The fields fit the room the dot leaves.

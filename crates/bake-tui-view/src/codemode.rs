@@ -989,7 +989,7 @@ mod tests {
         let lines = render(stopped, 60, look);
         assert_eq!(
             lines[0],
-            "╭─ {} codemode  1 call · 1 cancelled   interrupted ─╮"
+            "╭─ {} codemode ───── 1 call · 1 cancelled   interrupted ─╮"
         );
         // A blinking head keeps its width while hidden.
         let mut running = script(CallState::Running);
@@ -1080,16 +1080,16 @@ mod tests {
         );
         assert_eq!(
             truecolor[0],
-            "╭─ {} codemode  746 calls · 4 failed · 1 cancelled ─╮"
+            "╭─ {} codemode ───────────────────────── 746 calls · 4 failed · 1 cancelled ─╮"
         );
         assert_eq!(
             truecolor[2..],
             [
-                "│    ⋯ 744 earlier calls                            │",
-                r#"│    ✓ read  {"path":"a"}  5ms                      │"#,
-                "│    ✗ bash  {}  9ms                                │",
-                "│      exit 1                                       │",
-                "╰───────────────────────────────────────────────────╯",
+                "│    ⋯ 744 earlier calls                                                     │",
+                r#"│    ✓ read  {"path":"a"}  5ms                                               │"#,
+                "│    ✗ bash  {}  9ms                                                         │",
+                "│      exit 1                                                                │",
+                "╰────────────────────────────────────────────────────────────────────────────╯",
             ]
         );
         // Expanded, the calls not listed are still counted.
