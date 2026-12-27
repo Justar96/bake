@@ -6,10 +6,18 @@ use bake_coding_agent::mcp::{McpServerState, McpServerStatus, McpServers, OAUTH_
 use bake_tui_view::transcript::Row;
 use tokio::sync::watch;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NonDeclarableSnapshot {
+    name: String,
+    generation: u64,
+    tools: Vec<String>,
+}
+
 pub(super) struct McpNotices {
     servers: McpServers,
     changes: Option<watch::Receiver<u64>>,
     previous: Vec<McpServerStatus>,
+    previous_non_declarable: Vec<NonDeclarableSnapshot>,
 }
 
 impl McpNotices {
@@ -18,6 +26,7 @@ impl McpNotices {
             servers: servers.clone(),
             changes: Some(servers.subscribe()),
             previous: Vec::new(),
+            previous_non_declarable: Vec::new(),
         }
     }
 
@@ -32,15 +41,74 @@ impl McpNotices {
         }
     }
 
-    pub(super) fn take_rows(&mut self) -> Vec<Row> {
+    pub(super) fn take_rows(&mut self, codemode_active: bool) -> Vec<Row> {
         if let Some(changes) = &mut self.changes {
             changes.borrow_and_update();
         }
         let current = self.servers.statuses();
-        let rows = changed_rows(&self.previous, &current);
+        let current_non_declarable =
+            non_declarable_snapshots(&current, &self.servers.non_declarable_tools());
+        let mut rows = changed_rows(&self.previous, &current);
+        rows.extend(changed_non_declarable_rows(
+            &self.previous_non_declarable,
+            &current_non_declarable,
+            codemode_active,
+        ));
         self.previous = current;
+        self.previous_non_declarable = current_non_declarable;
         rows
     }
+}
+
+fn non_declarable_snapshots(
+    statuses: &[McpServerStatus],
+    non_declarable: &[(String, Vec<String>)],
+) -> Vec<NonDeclarableSnapshot> {
+    non_declarable
+        .iter()
+        .filter(|(_, tools)| !tools.is_empty())
+        .filter_map(|(name, tools)| {
+            let generation = statuses.iter().find_map(|status| match &status.state {
+                McpServerState::Connected { generation, .. } if status.name == *name => {
+                    Some(*generation)
+                }
+                _ => None,
+            })?;
+            Some(NonDeclarableSnapshot {
+                name: name.clone(),
+                generation,
+                tools: tools.clone(),
+            })
+        })
+        .collect()
+}
+
+fn changed_non_declarable_rows(
+    previous: &[NonDeclarableSnapshot],
+    current: &[NonDeclarableSnapshot],
+    codemode_active: bool,
+) -> Vec<Row> {
+    current
+        .iter()
+        .filter(|entry| !entry.tools.is_empty() && !previous.contains(entry))
+        .map(|entry| {
+            let name = super::visible(&entry.name);
+            let tools = entry
+                .tools
+                .iter()
+                .map(|tool| super::visible(tool))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let routing = if codemode_active {
+                "reached through codemode instead of direct calls"
+            } else {
+                "omitted while codemode is off"
+            };
+            Row::Info(format!(
+                "MCP server \"{name}\" has tools with non-declarable schemas ({tools}); {routing}."
+            ))
+        })
+        .collect()
 }
 
 fn changed_rows(previous: &[McpServerStatus], current: &[McpServerStatus]) -> Vec<Row> {
@@ -198,5 +266,79 @@ mod tests {
         ] {
             assert!(changed_rows(&[], &snapshot(state)).is_empty());
         }
+    }
+
+    #[test]
+    fn non_declarable_tools_emit_once_per_generation_and_respect_codemode_state() {
+        let gen1 = non_declarable_snapshots(
+            &snapshot(McpServerState::Connected {
+                tools: 2,
+                generation: 1,
+                refresh_error: None,
+            }),
+            &[("fixture".into(), vec!["$vectorSearch".into(), "agg".into()])],
+        );
+        assert_eq!(
+            changed_non_declarable_rows(&[], &gen1, true),
+            [Row::Info(
+                "MCP server \"fixture\" has tools with non-declarable schemas ($vectorSearch, agg); reached through codemode instead of direct calls."
+                    .into()
+            )]
+        );
+        // Repeated snapshot for the same generation is quiet.
+        assert!(changed_non_declarable_rows(&gen1, &gen1, true).is_empty());
+
+        // Refresh failure on the same generation does not re-emit the notice.
+        let gen1_refresh_err = non_declarable_snapshots(
+            &snapshot(McpServerState::Connected {
+                tools: 2,
+                generation: 1,
+                refresh_error: Some("failed".into()),
+            }),
+            &[("fixture".into(), vec!["$vectorSearch".into(), "agg".into()])],
+        );
+        assert!(changed_non_declarable_rows(&gen1, &gen1_refresh_err, true).is_empty());
+
+        // A new generation re-emits the notice, and reflects codemode off accurately.
+        let gen2 = non_declarable_snapshots(
+            &snapshot(McpServerState::Connected {
+                tools: 2,
+                generation: 2,
+                refresh_error: None,
+            }),
+            &[("fixture".into(), vec!["$vectorSearch".into()])],
+        );
+        assert_eq!(
+            changed_non_declarable_rows(&gen1, &gen2, false),
+            [Row::Info(
+                "MCP server \"fixture\" has tools with non-declarable schemas ($vectorSearch); omitted while codemode is off."
+                    .into()
+            )]
+        );
+
+        // Disconnected servers are excluded from non-declarable snapshots.
+        let disconnected = non_declarable_snapshots(
+            &snapshot(McpServerState::Disconnected {
+                error: "gone".into(),
+            }),
+            &[("fixture".into(), vec!["$vectorSearch".into()])],
+        );
+        assert!(disconnected.is_empty());
+    }
+
+    #[test]
+    fn non_declarable_notice_sanitizes_control_and_bidi_characters() {
+        let current = vec![NonDeclarableSnapshot {
+            name: "srv\u{1b}[31m\n\u{202e}".into(),
+            generation: 1,
+            tools: vec!["bad\u{07}\rtool".into()],
+        }];
+        assert_eq!(
+            changed_non_declarable_rows(&[], &current, true),
+            [Row::Info(
+                "MCP server \"srv\\u{1b}[31m\\u{a}\\u{202e}\" has tools with non-declarable schemas (bad\\u{7}\\u{d}tool); reached through codemode instead of direct calls."
+                    .into()
+            )]
+        );
     }
 }

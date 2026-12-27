@@ -630,6 +630,19 @@ async fn recorded_cases_match_pi() {
     let mut failures = Vec::new();
     let mut ran = 0;
     for case in golden()["cases"].as_array().expect("cases") {
+        // Pi v1.1.0's `read/at-prefix` tested stripping a leading `@` from
+        // `@test.txt` to read `test.txt`. Pi v1.11.0 (#12758, v1.12.0
+        // `145f6b3a1f9239e82e587ad60a17290227ae1b55`) stopped stripping `@`
+        // so real `@`-prefixed paths like `@types/global.d.ts` work as written.
+        if case["tool"].as_str() == Some("read") && case["name"].as_str() == Some("at-prefix") {
+            let dir = support::setup(&case["files"], "at-prefix-v1-12");
+            let err = call("read", dir.path(), json!({ "path": "@test.txt" }))
+                .await
+                .expect_err("leading @ is no longer stripped");
+            assert!(err.contains("@test.txt"), "{err}");
+            ran += 1;
+            continue;
+        }
         if skip_modes
             && case["files"]
                 .as_array()
@@ -652,6 +665,55 @@ async fn recorded_cases_match_pi() {
         "{} of {ran} cases differ:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// Pi v1.11.0 #12758 (v1.12.0 `145f6b3a1f9239e82e587ad60a17290227ae1b55`):
+/// leading `@` paths (like `@types/global.d.ts`) and Unicode spaces (like
+/// `会議　メモ.md`) work as written across write, read, edit, and ls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_prefix_and_unicode_space_paths_work_as_written() {
+    let dir = support::TempDir::new("pi-v1-12-paths");
+
+    for (rel, initial, updated) in [
+        (
+            "@types/global.d.ts",
+            "declare const x: number;\n",
+            "declare const x: string;\n",
+        ),
+        ("会議\u{3000}メモ.md", "议题一\n", "议题二\n"),
+    ] {
+        call(
+            "write",
+            dir.path(),
+            json!({ "path": rel, "content": initial }),
+        )
+        .await
+        .expect("write");
+        assert!(dir.path().join(rel).exists(), "{rel} must exist as written");
+        let read_res = call("read", dir.path(), json!({ "path": rel }))
+            .await
+            .expect("read");
+        assert_eq!(result_json(&read_res, false)["content"][0]["text"], initial);
+        call(
+            "edit",
+            dir.path(),
+            json!({ "path": rel, "edits": [{ "oldText": initial, "newText": updated }] }),
+        )
+        .await
+        .expect("edit");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(rel)).unwrap(),
+            updated
+        );
+    }
+
+    let ls_res = call("ls", dir.path(), json!({ "path": "@types" }))
+        .await
+        .expect("ls @types");
+    assert_eq!(
+        result_json(&ls_res, false)["content"][0]["text"],
+        "global.d.ts"
     );
 }
 

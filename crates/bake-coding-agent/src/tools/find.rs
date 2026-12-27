@@ -1,11 +1,14 @@
-//! The `find` tool, ported from Pi `src/core/tools/find.ts` (v1.1.0; the
-//! limit handling from v1.5.2; see the crate's `NOTICE`): `fd --glob` from
-//! `PATH`, its paths made relative to the search directory with `/`
-//! separators, limited to `limit` results and 50 KB. Outside a git
-//! repository `--no-require-git` keeps `.gitignore` in force; a pattern
-//! with `/` matches full paths. A limit below 1 means 1, a fractional one
-//! is floored, and fd is asked for one result past it, so the limit notice
-//! appears only when more results exist.
+//! The `find` tool, ported from Pi `src/core/tools/find.ts` (v1.12.0
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's `NOTICE`):
+//! `fd --glob` from `PATH`, its paths made relative to the search directory
+//! with `/` separators, limited to `limit` results and 50 KB. Outside a git
+//! repository `--no-require-git` keeps `.gitignore` in force. Leading `./` is
+//! stripped, Windows `\` separators are normalized to `/` (Pi 1.5.1 #9262),
+//! patterns without `/` match filenames at any depth, and relative path
+//! patterns containing `/` are anchored to `search_path` (Pi 1.6.0 #12066,
+//! #12020). A limit below 1 means 1, a fractional one is floored, and fd is
+//! asked for one result past it, so the limit notice appears only when more
+//! results exist.
 //!
 //! # Deviations from Pi
 //!
@@ -28,7 +31,7 @@ use crate::tools::definition::{
 use crate::tools::head::HeadCollector;
 use crate::tools::js::{number_to_string, number_value, trim};
 use crate::tools::ls::MAX_SAFE_INTEGER;
-use crate::tools::path_utils::{path_exists, resolve_to_cwd};
+use crate::tools::path_utils::{path_exists, resolve_read_path};
 use crate::tools::process::{self, Ended, Flow, node_relative};
 use crate::tools::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, format_size};
 
@@ -118,6 +121,36 @@ pub(crate) fn effective_limit(limit: Option<f64>) -> f64 {
     limit.unwrap_or(DEFAULT_LIMIT).floor().max(1.0)
 }
 
+/// Normalize a `find` glob pattern: on Windows convert `\` to `/` (#9262),
+/// and strip any leading `./` runs so fd's `--full-path` matches (#12066).
+pub(crate) fn normalize_find_pattern(pattern: &str, is_windows: bool) -> String {
+    let owned;
+    let mut rest = if is_windows {
+        owned = pattern.replace('\\', "/");
+        owned.as_str()
+    } else {
+        pattern
+    };
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped;
+    }
+    rest.to_owned()
+}
+
+/// Escape glob metacharacters in a directory root prefixed onto a `--full-path`
+/// glob pattern (`\`, `*`, `?`, `[`, `]`, `{`, `}`).
+fn escape_glob_root(root: &str) -> String {
+    let trimmed = root.trim_end_matches('/');
+    let mut escaped = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// Pi's `fd` arguments for a search returning at most `limit` results:
 /// fd is asked for one more, which tells "exactly `limit`" apart from
 /// "more than `limit`".
@@ -142,11 +175,28 @@ pub(crate) fn fd_args(pattern: &str, search_path: &Path, limit: f64) -> Vec<OsSt
     }
     args.push("--max-results".into());
     args.push(number_to_string(limit + 1.0).into());
-    let mut effective = pattern.to_owned();
-    if pattern.contains('/') {
+    let mut effective = normalize_find_pattern(pattern, cfg!(windows));
+    let is_path_pattern = effective.contains('/');
+    // fd's smart case: an all-lowercase pattern matches case-insensitively.
+    let ignore_case = effective == effective.to_lowercase();
+    // A relative path pattern is anchored at search_path (Pi 1.6.0 #12066):
+    // 'src/*.ts' finds 'src/a.ts' but not 'pkg/src/b.ts'; '**/src/*.ts' finds both.
+    let is_relative_path_pattern =
+        is_path_pattern && !effective.starts_with('/') && !Path::new(&effective).is_absolute();
+    if is_path_pattern {
         args.push("--full-path".into());
-        if !pattern.starts_with('/') && !pattern.starts_with("**/") && pattern != "**" {
-            effective = format!("**/{pattern}");
+        if is_relative_path_pattern {
+            let root_str = search_path.to_string_lossy();
+            let root_posix = if cfg!(windows) {
+                root_str.replace('\\', "/")
+            } else {
+                root_str.into_owned()
+            };
+            let escaped_root = escape_glob_root(&root_posix);
+            effective = format!("{escaped_root}/{effective}");
+            if ignore_case {
+                args.push("--ignore-case".into());
+            }
         }
         if cfg!(windows) {
             effective = effective.replace('/', r"[/\\]");
@@ -252,7 +302,7 @@ async fn execute(
     }
     let pattern = string_arg(&args, "pattern");
     let path = optional_string_arg(&args, "path").filter(|path| !path.is_empty());
-    let search_path = resolve_to_cwd(path.as_deref().unwrap_or("."), &cwd)?;
+    let search_path = resolve_read_path(path.as_deref().unwrap_or("."), &cwd)?;
     let limit = effective_limit(number_arg(&args, "limit"));
     let Some(fd) = process::find_executable(&["fd", "fdfind"]) else {
         return Err("fd is not available and could not be downloaded".into());
@@ -413,6 +463,64 @@ mod tests {
             "No files found matching pattern"
         );
         assert_eq!(blank(1).err().as_deref(), Some("fd exited with code 1"));
+    }
+
+    // Pi 1.6.0 #12066, #12020 & 1.5.1 #9262: relative path patterns anchor to
+    // search_path, leading `./` is stripped, Windows `\` is normalized, and
+    // filename-only patterns stay unanchored without `--full-path`.
+    #[test]
+    fn normalizes_and_anchors_find_patterns() {
+        assert_eq!(normalize_find_pattern("./src/*.ts", false), "src/*.ts");
+        assert_eq!(normalize_find_pattern("././src/*.ts", false), "src/*.ts");
+        assert_eq!(normalize_find_pattern("src\\**\\*.ts", true), "src/**/*.ts");
+        assert_eq!(normalize_find_pattern(".\\src\\*.ts", true), "src/*.ts");
+        // On POSIX, backslash remains a glob escape character.
+        assert_eq!(
+            normalize_find_pattern(r"foo\*bar.txt", false),
+            r"foo\*bar.txt"
+        );
+
+        let pattern_arg = |pattern: &str, root: &str| {
+            let args = fd_args(pattern, Path::new(root), 100.0);
+            let sep = args.iter().position(|a| a == "--").expect("--");
+            (
+                args.iter().any(|a| a == "--full-path"),
+                args.iter().any(|a| a == "--ignore-case"),
+                args[sep + 1].to_string_lossy().into_owned(),
+            )
+        };
+
+        // Filename-only pattern: no --full-path, matches at any depth.
+        assert_eq!(
+            pattern_arg("*.ts", "/Users/Alice/proj"),
+            (false, false, "*.ts".into())
+        );
+
+        // Relative path pattern: anchored to search_path with --full-path and
+        // explicit --ignore-case for lowercase user patterns.
+        assert_eq!(
+            pattern_arg("src/*.ts", "/Users/Alice/proj"),
+            (true, true, "/Users/Alice/proj/src/*.ts".into())
+        );
+        assert_eq!(
+            pattern_arg("./src/*.ts", "/Users/Alice/proj/"),
+            (true, true, "/Users/Alice/proj/src/*.ts".into())
+        );
+        // Uppercase in user pattern preserves case sensitivity (no --ignore-case).
+        assert_eq!(
+            pattern_arg("src/App*.ts", "/Users/Alice/proj"),
+            (true, false, "/Users/Alice/proj/src/App*.ts".into())
+        );
+        // Glob metacharacters in search_path are escaped.
+        assert_eq!(
+            pattern_arg("src/*.ts", "/tmp/a[1]*b?{c}"),
+            (true, true, r"/tmp/a\[1\]\*b\?\{c\}/src/*.ts".into())
+        );
+        // Absolute path pattern is kept as given.
+        assert_eq!(
+            pattern_arg("/etc/*.conf", "/Users/Alice/proj"),
+            (true, false, "/etc/*.conf".into())
+        );
     }
 
     // Pi `test/suite/regressions/6104-find-root-relativization.test.ts`,

@@ -1,5 +1,5 @@
-//! The `read` tool, ported from Pi `src/core/tools/read.ts` (v1.1.0; see
-//! the crate's `NOTICE`).
+//! The `read` tool, ported from Pi `src/core/tools/read.ts` (v1.12.0
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's `NOTICE`).
 //!
 //! Text is read as UTF-8 with replacement characters, split on `\n`, and
 //! returned from `offset` (1-based) for `limit` lines, then truncated to
@@ -39,7 +39,7 @@ use crate::tools::head::HeadCollector;
 use crate::tools::image::{self, ImageResizeOptions, ProcessedImage};
 use crate::tools::js::{as_index, number_to_string, slice_index};
 use crate::tools::node_error;
-use crate::tools::path_utils::resolve_read_path;
+use crate::tools::path_utils::resolve_read_candidate;
 use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, TruncationOptions, TruncationResult,
     format_size,
@@ -270,7 +270,8 @@ fn text_block(text: String) -> UserContentBlock {
 }
 
 fn read(request: &ReadRequest<'_>) -> Result<ReadOutput, String> {
-    let absolute = resolve_read_path(request.path, request.cwd)?;
+    let candidate = resolve_read_candidate(request.path, request.cwd)?;
+    let absolute = candidate.absolute_path;
     node_error::access(&absolute, false)
         .map_err(|error| node_error::message(&error, "access", Some(&absolute)))?;
     // The version comes first, so a change made while the file is read
@@ -279,7 +280,7 @@ fn read(request: &ReadRequest<'_>) -> Result<ReadOutput, String> {
     let mime = sniff(&absolute)?;
     let output = match mime {
         Some(mime) => read_image(request, &absolute, mime),
-        None => read_text(request, &absolute),
+        None => read_text(request, &absolute, &candidate.spelling),
     }?;
     request.files.record(&absolute, seen);
     Ok(output)
@@ -525,7 +526,7 @@ fn scan_text(
     })
 }
 
-fn read_text(request: &ReadRequest<'_>, path: &Path) -> Result<ReadOutput, String> {
+fn read_text(request: &ReadRequest<'_>, path: &Path, shown: &str) -> Result<ReadOutput, String> {
     // Pi: `offset ? Math.max(0, offset - 1) : 0`.
     let start_line = match request.offset {
         Some(offset) if offset != 0.0 && !offset.is_nan() => (offset - 1.0).max(0.0),
@@ -571,7 +572,7 @@ fn read_text(request: &ReadRequest<'_>, path: &Path) -> Result<ReadOutput, Strin
         let text = format!(
             "[Line {display} is {}, exceeds {max} limit. Use bash: sed -n '{display}p' {} | head -c {DEFAULT_MAX_BYTES}]",
             format_size(first_len),
-            request.path
+            shown
         );
         (text, Some(truncation))
     } else if truncation.truncated {

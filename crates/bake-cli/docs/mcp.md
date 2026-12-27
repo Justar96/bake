@@ -29,8 +29,9 @@ The file uses the `mcpServers` shape other MCP clients share:
 - `cwd` is the server's directory, relative to the session's working directory.
 - `url` is a Streamable HTTP endpoint instead of a program; `headers` are sent with every request to it, and their values may reference variables the same way. The legacy HTTP+SSE transport (`"type": "sse"`) is not supported.
 - `timeout` is each request's limit in seconds (default 60). It also bounds a server that never answers `initialize`.
+- `protocol` is `"auto"` (the default) or `"2026-07-28"`. Under `"auto"`, bake negotiates the standard stateful handshake first and falls back to the `2026-07-28` stateless revision (`server/discover`), restarting a `command` server once if needed; `"2026-07-28"` skips the stateful handshake and uses the stateless protocol directly.
 - `enabled: false` keeps an entry without starting it.
-- `exposure` is `direct` (the default: its tools are given to the model) or `hidden` (they are not); `toolExposure` sets it for single tools by name or `*` pattern. A `hidden` server's resources are not reachable either.
+- `exposure` is `direct` (the default: its tools are declared directly to the model), `codemode` (its tools are reachable only from `codemode` scripts and are not declared directly, or omitted when `codemode` is off), or `hidden` (they are not reachable at all); `toolExposure` sets it for single tools by name or `*` pattern. A `direct` tool whose input schema cannot be declared to LLM providers (for example a tool whose schema is not a JSON object or uses unsupported top-level keywords, such as `$vectorSearch`) is automatically demoted to `codemode` (or omitted while `codemode` is off), and interactive sessions show a notice naming it. A `hidden` server's resources are not reachable either.
 - `description` is a one-sentence note about what the server offers. The model reads its first line in the `mcp_servers` section of the system prompt, in place of the server's own instructions.
 - `trustReadOnly: true` trusts the server's `readOnlyHint`: a tool the server marks read-only runs as a read, at once with the reads next to it in a response, and still runs after a failed `edit` or `write`. Without it, the hint is only the server's claim, and every tool of the server runs alone, in the order the model wrote the calls, and is answered with an error instead of run after a failed `edit` or `write` earlier in the same response. Set it only for a server you trust to mark its tools truthfully.
 
@@ -95,6 +96,8 @@ A server may return `instructions` from its handshake, describing what it offers
 
 Servers start in the background as the session opens. The first prompt waits up to 10 seconds for servers still starting, so their tools are in its first request; a server that is slower, or a `url` server still reconnecting, adds its tools to a later prompt. Esc stops a running MCP call without stopping its server. When the session ends, bake stops every server and the processes it started before it exits; in print mode Ctrl+C, `SIGTERM`, and `SIGHUP` do the same at any point, while startup waits for piped input or for servers, or while a prompt runs. `/new`, `/resume`, `/fork`, and `/clone` stop the current session's servers before the next session starts its own.
 
+In an interactive session, `/mcp` opens a read-only sheet listing each configured server in `mcp.json` order, with its state, transport (`stdio` or `http`), negotiated or configured protocol version, exposure (`direct`, `codemode`, or `hidden`, plus `trustReadOnly`), direct and codemode-only tool counts, whether it offers resources, and any non-declarable tools or status notes (without credentials, headers, environment values, or raw server output).
+
 ## Tool flags
 
 `--tools`, `--exclude-tools`, and `--no-tools` restrict MCP tools as they restrict the built-in ones, including tools a server adds later. A tool they leave out is neither given to the model nor run if the model names it.
@@ -109,4 +112,4 @@ A problem with `mcp.json` or one of its entries is a warning when bake starts; t
 
 ## Not supported yet
 
-OAuth sign-in, reconnecting a `command` server that stopped (its tools are removed instead), resource subscriptions, prompts, code mode and tool search exposures, and a `/mcp` command are not available.
+OAuth sign-in, reconnecting a `command` server that stopped (its tools are removed instead), resource subscriptions, prompts, and tool search exposures (`deferred` / `codemode-deferred`) are not available.

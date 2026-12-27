@@ -66,6 +66,46 @@ async fn supports_top_level_await() {
 }
 
 #[tokio::test]
+async fn allows_a_local_tools_or_console_declaration() {
+    for (declaration, name) in [
+        ("const", "tools"),
+        ("let", "tools"),
+        ("const", "console"),
+        ("let", "console"),
+    ] {
+        let execution = execute(
+            &format!(
+                r#"
+                {declaration} {name} = await globalThis.tools.echo("local");
+                text({name});
+                globalThis.console.log("global");
+                return await globalThis.tools.echo("global");
+                "#
+            ),
+            Setup::tools(vec![echo()]),
+        )
+        .await;
+        assert_eq!(
+            execution.value(),
+            Some(&json!("global")),
+            "{declaration} {name}"
+        );
+        assert_eq!(
+            execution.output,
+            [text("local"), console("global")],
+            "{declaration} {name}"
+        );
+        assert_eq!(execution.calls.len(), 2);
+        assert!(
+            execution
+                .calls
+                .iter()
+                .all(|call| call.name == "echo" && call.status == CallStatus::Ok)
+        );
+    }
+}
+
+#[tokio::test]
 async fn collects_text_image_and_console_output_in_order() {
     let execution = run(&format!(
         r#"
@@ -543,11 +583,50 @@ async fn aborts_unawaited_calls_when_the_script_returns() {
 }
 
 #[tokio::test]
+async fn calls_the_one_tool_a_member_names_but_for_case_and_punctuation() {
+    let resolved = execute(
+        "return [tools.Echo === tools.echo, await tools.WebSearch({}), await tools.MCP__Docs__search()];",
+        Setup::tools(vec![
+            echo(),
+            tool("web-search", |_| Ok(Some(json!("found")))),
+            tool("mcp__docs__search", |_| Ok(Some(json!("docs")))),
+        ]),
+    )
+    .await;
+    assert_eq!(resolved.value(), Some(&json!([true, "found", "docs"])));
+
+    let namespaced = execute(
+        "return await tools.mcp__radius.MembersList();",
+        Setup::tools(vec![tool("mcp__radius__members_list", |_| {
+            Ok(Some(json!("members")))
+        })]),
+    )
+    .await;
+    assert_eq!(namespaced.value(), Some(&json!("members")));
+
+    let models = execute(
+        "return await models.Classify();",
+        Setup {
+            globals: vec![global("models.classify", false, |_| {
+                Some(json!("classified"))
+            })],
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert_eq!(models.value(), Some(&json!("classified")));
+}
+
+#[tokio::test]
 async fn names_close_matches_when_a_script_reads_a_tool_that_does_not_exist() {
     async fn attempt(expression: &str) -> Value {
         let execution = execute(
             &format!("return {expression};"),
-            Setup::tools(vec![echo(), tool("web-search", |_| Ok(Some(json!(""))))]),
+            Setup::tools(vec![
+                echo(),
+                tool("e-cho", |_| Ok(Some(json!("")))),
+                tool("web-search", |_| Ok(Some(json!("")))),
+            ]),
         )
         .await;
         match &execution.outcome.result {
@@ -555,14 +634,15 @@ async fn names_close_matches_when_a_script_reads_a_tool_that_does_not_exist() {
             Err(failure) => Value::String(failure.message().to_owned()),
         }
     }
+    // Two tools are spelled `echo` but for punctuation: neither is called.
     assert_eq!(
         attempt("tools.Echo").await,
         json!(
-            "tools.Echo does not exist. Did you mean tools.echo? ALL_TOOLS lists every tool; searchTools(query) finds tools by topic. Check for a member with \"Echo\" in tools."
+            "tools.Echo does not exist. Did you mean tools.echo, tools.e_cho? ALL_TOOLS lists every tool; searchTools(query) finds tools by topic. Check for a member with \"Echo\" in tools."
         )
     );
     assert!(
-        attempt("tools.websearch")
+        attempt("tools.search")
             .await
             .as_str()
             .is_some_and(|text| text.contains("Did you mean tools.web_search?"))
@@ -571,7 +651,7 @@ async fn names_close_matches_when_a_script_reads_a_tool_that_does_not_exist() {
         attempt("tools.nothing")
             .await
             .as_str()
-            .is_some_and(|text| text.contains("Available: echo, web_search."))
+            .is_some_and(|text| text.contains("Available: echo, e_cho, web_search."))
     );
     assert_eq!(
         attempt(
@@ -580,6 +660,114 @@ async fn names_close_matches_when_a_script_reads_a_tool_that_does_not_exist() {
         .await,
         json!([true, false, "undefined", "{}"])
     );
+}
+
+#[tokio::test]
+async fn says_when_the_scripts_own_declaration_hides_a_global() {
+    for (script, name) in [
+        ("const text = text('a'); return text;", "text"),
+        ("const tools = await tools.echo(1); return tools;", "tools"),
+        ("const store = store('k', 1); return store;", "store"),
+        (
+            "const searchTools = await searchTools('x'); return searchTools;",
+            "searchTools",
+        ),
+    ] {
+        let execution = execute(
+            script,
+            Setup {
+                tools: vec![echo()],
+                globals: vec![global("searchTools", true, |_| Some(json!([])))],
+                ..Setup::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            execution.failure().message(),
+            format!(
+                "{name} is not initialized: the script declares its own {name}, which hides the global {name}; name the variable differently"
+            ),
+            "{script}"
+        );
+    }
+    let local = run("const value = later; const later = 1; return value;").await;
+    assert_eq!(local.failure().message(), "later is not initialized");
+}
+
+#[tokio::test]
+async fn reads_a_dotted_namespace_as_the_flat_tool_names_below_it() {
+    let tools = || {
+        Setup::tools(vec![
+            tool("mcp__radius__members_list", |_| Ok(Some(json!("members")))),
+            tool("mcp__radius__orgs_list", |_| Ok(Some(json!("orgs")))),
+        ])
+    };
+    let result = execute(
+        r#"
+        return {
+            calls: [
+                await tools.mcp__radius.members_list(),
+                await tools.mcp.radius.orgs_list(),
+                await tools.mcp.radius__orgs_list(),
+            ],
+            truthy: Boolean(tools.mcp__radius),
+            same: tools.mcp__radius === tools.mcp.radius,
+            listed: ['mcp__radius' in tools, Object.keys(tools)],
+            allTools: ALL_TOOLS.map((entry) => entry.name),
+            members: Object.keys(tools.mcp__radius),
+        };
+        "#,
+        tools(),
+    )
+    .await;
+    assert_eq!(
+        result.value(),
+        Some(&json!({
+            "calls": ["members", "orgs", "orgs"],
+            "truthy": true,
+            "same": true,
+            "listed": [false, ["mcp__radius__members_list", "mcp__radius__orgs_list"]],
+            "allTools": ["mcp__radius__members_list", "mcp__radius__orgs_list"],
+            "members": ["members_list", "orgs_list"],
+        }))
+    );
+
+    let typo = execute("return tools.mcp__radius.member_list;", tools()).await;
+    assert_eq!(
+        typo.failure().message(),
+        "tools.mcp__radius.member_list does not exist. Available: members_list, orgs_list. ALL_TOOLS lists every tool; searchTools(query) finds tools by topic. Check for a member with \"member_list\" in tools.mcp__radius."
+    );
+
+    let called = execute(
+        r#"return await tools.mcp__radius({ query: "members" });"#,
+        tools(),
+    )
+    .await;
+    assert_eq!(
+        called.failure().message(),
+        "tools.mcp__radius is a namespace, not a tool: call one of its tools, tools.mcp__radius.members_list(args). ALL_TOOLS lists every tool; searchTools(query) finds tools by topic."
+    );
+
+    let none = execute("return tools.mcp__radiu;", tools()).await;
+    assert!(
+        none.failure()
+            .message()
+            .contains("tools.mcp__radiu does not exist."),
+        "{}",
+        none.failure().message()
+    );
+}
+
+#[tokio::test]
+async fn matches_a_namespaces_members_in_any_spelling() {
+    let result = execute(
+        "return [await tools.MCP.Docs.Search(), await tools.mcp.DOCS.search()];",
+        Setup::tools(vec![tool("mcp__docs__search", |_| {
+            Ok(Some(json!("found")))
+        })]),
+    )
+    .await;
+    assert_eq!(result.value(), Some(&json!(["found", "found"])));
 }
 
 /// Pi's "supports register and unregister between executions": each run sees

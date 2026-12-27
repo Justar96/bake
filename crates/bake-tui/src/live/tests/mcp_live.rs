@@ -252,3 +252,60 @@ fn an_mcp_startup_failure_is_shown_and_normal_shutdown_is_quiet() {
     healthy.wait(|state| matches!(state, McpServerState::Connected { .. }));
     healthy.stop();
 }
+
+#[test]
+fn mcp_slash_command_opens_read_only_server_sheet_for_live_server() {
+    use bake_tui_view::dialog::{DialogAnswer, DialogKind, InfoLine};
+
+    let fixture = Fixture::new();
+    let mut live = McpHarness::new(&fixture, false);
+    live.wait(|state| matches!(state, McpServerState::Connected { .. }));
+
+    live.h.submit_id(1, Submission::FollowUp("/mcp".into()));
+    let updates = live
+        .h
+        .until(|update| matches!(update, RuntimeUpdate::Dialog(Some(_))));
+    let (id, dialog) = updates
+        .into_iter()
+        .find_map(|update| match update {
+            RuntimeUpdate::Dialog(Some(request)) => match request.kind {
+                DialogKind::Info(dialog) => Some((request.id, dialog)),
+                other => panic!("expected info dialog, got {other:?}"),
+            },
+            _ => None,
+        })
+        .expect("dialog request");
+    assert_eq!(dialog.title, "MCP servers");
+    assert!(
+        dialog
+            .lines
+            .contains(&InfoLine::Heading("fixture · connected".into())),
+        "{:?}",
+        dialog.lines
+    );
+    assert!(
+        dialog.lines.contains(&InfoLine::Field {
+            label: "Transport".into(),
+            value: "stdio".into(),
+        }),
+        "{:?}",
+        dialog.lines
+    );
+    assert!(
+        dialog.lines.contains(&InfoLine::Field {
+            label: "Exposure".into(),
+            value: "direct".into(),
+        }),
+        "{:?}",
+        dialog.lines
+    );
+
+    live.h.port().request(Request::Dialog {
+        id,
+        answer: DialogAnswer::Cancel,
+    });
+    live.h
+        .until(|update| matches!(update, RuntimeUpdate::Admitted(1)));
+    assert_eq!(live.h.faux.call_count(), 0);
+    live.stop();
+}

@@ -1,6 +1,7 @@
 //! Message conversion and stream assembly for OpenAI Responses.
 //!
-//! Ported from Pi `packages/ai/src/api/openai-responses-shared.ts` (v1.1.0).
+//! Ported from Pi `packages/ai/src/api/openai-responses-shared.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`).
 //! Not ported: grammar-constrained custom tools, message-anchored
 //! `additional_tools`, and client tool search; without them every request
 //! sends the current tool set at the top level.
@@ -22,7 +23,7 @@ use crate::types::{
 };
 use crate::utils::event_stream::AssistantMessageEventSender;
 use crate::utils::hash::short_hash;
-use crate::utils::json_parse::{StreamingJsonObject, parse_streaming_json_object};
+use crate::utils::json_parse::{StreamingJsonObject, parse_tool_call_arguments};
 use crate::utils::text::{get_system_message_text, render_system_message_update};
 use crate::utils::tool_argument_guard::{ArgumentScan, DEFAULT_MAX_TOOL_ARGUMENT_WHITESPACE};
 use crate::utils::transcript::resolve_transcript;
@@ -265,6 +266,7 @@ pub fn convert_responses_messages(
                             }
                             item.insert("call_id".into(), json!(call_id));
                             item.insert("name".into(), json!(call.name));
+                            item.insert("status".into(), json!("completed"));
                             item.insert(
                                 "arguments".into(),
                                 json!(serde_json::to_string(&call.arguments).unwrap_or_default()),
@@ -894,17 +896,12 @@ impl ResponsesStreamProcessor {
                 };
                 let source = non_empty_str(item.get("arguments"))
                     .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if partial.is_empty() {
-                            "{}".to_owned()
-                        } else {
-                            partial
-                        }
-                    });
-                let arguments = parse_streaming_json_object(Some(&source));
+                    .unwrap_or(partial);
+                let (arguments, arguments_error) = parse_tool_call_arguments(Some(&source));
                 let tool_call = match self.output.content.get_mut(index) {
                     Some(AssistantContentBlock::ToolCall(call)) => {
                         call.arguments = arguments;
+                        call.arguments_error = arguments_error;
                         if let Some(namespace) = item.get("namespace").and_then(Value::as_str) {
                             call.namespace = Some(namespace.to_owned());
                         }

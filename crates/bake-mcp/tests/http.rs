@@ -17,7 +17,7 @@ use std::time::Duration;
 use bake_mcp::{
     ClientEvent, ClientEvents, ClientOptions, CloseReason, ConnectError, Diagnostic, HttpError,
     HttpOptions, HttpTransport, Implementation, McpClient, MessageReceiver, MessageSender,
-    ProtocolVersion, RequestError, SessionClose,
+    ProtocolVersion, RequestError, SessionClose, SubscriptionFilter,
 };
 use fixture::{
     Request, Responder, SESSION, Server, bounded, handler, initialize_result, protocol, tool_result,
@@ -1319,4 +1319,335 @@ async fn a_timed_out_fixture_stop_still_aborts_and_awaits_its_server_task() {
         .await
         .unwrap();
     let _ = bounded("the client request", client).await;
+}
+
+async fn stateless_protocol(request: Request, mut responder: Responder) {
+    if request.method != "POST" {
+        return responder.send(405, &[], b"").await;
+    }
+    let body = request.json();
+    let id = body["id"].clone();
+    let reply = |status: u16, payload: serde_json::Value| {
+        let mut response = serde_json::Map::new();
+        response.insert("jsonrpc".into(), "2.0".into());
+        response.insert("id".into(), id.clone());
+        for (k, v) in payload.as_object().unwrap() {
+            response.insert(k.clone(), v.clone());
+        }
+        (status, serde_json::Value::Object(response))
+    };
+    match body["method"].as_str() {
+        Some("initialize") => {
+            let (status, payload) = reply(
+                400,
+                json!({
+                    "error": {
+                        "code": -32022,
+                        "message": "Unsupported protocol version",
+                        "data": {"supported": ["2026-07-28"]}
+                    }
+                }),
+            );
+            let bytes = payload.to_string().into_bytes();
+            responder
+                .send(
+                    status,
+                    &[
+                        ("content-type", "application/json"),
+                        ("mcp-session-id", "ignored"),
+                    ],
+                    &bytes,
+                )
+                .await;
+        }
+        Some("server/discover") => {
+            let (status, payload) = reply(
+                200,
+                json!({
+                    "result": {
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": {"tools": {}}
+                    }
+                }),
+            );
+            let bytes = payload.to_string().into_bytes();
+            responder
+                .send(
+                    status,
+                    &[
+                        ("content-type", "application/json"),
+                        ("mcp-session-id", "ignored"),
+                    ],
+                    &bytes,
+                )
+                .await;
+        }
+        Some("tools/list") => {
+            let (status, payload) = reply(
+                200,
+                json!({
+                    "result": {
+                        "tools": [{
+                            "name": "deploy",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}
+                            }
+                        }]
+                    }
+                }),
+            );
+            let bytes = payload.to_string().into_bytes();
+            responder
+                .send(status, &[("content-type", "application/json")], &bytes)
+                .await;
+        }
+        Some("resources/read") => {
+            let (status, payload) = reply(
+                404,
+                json!({
+                    "error": {"code": -32602, "message": "Unknown resource"}
+                }),
+            );
+            let bytes = payload.to_string().into_bytes();
+            responder
+                .send(status, &[("content-type", "application/json")], &bytes)
+                .await;
+        }
+        _ => {
+            let _ = responder
+                .head(200, &[("content-type", "text/event-stream")])
+                .await;
+            let event = format!(
+                "id: 1\ndata: {}\n\n",
+                json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "done"}]}})
+            );
+            let _ = responder.write(event.as_bytes()).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn stateless_http_falls_back_sends_headers_without_session_and_handles_4xx_jsonrpc() {
+    let server = Server::start(handler(stateless_protocol)).await;
+    let (transport, client, _events) = connect(http(&server)).await;
+    assert!(client.is_stateless());
+    assert_eq!(client.server().protocol_version, ProtocolVersion::STATELESS);
+    assert!(!transport.has_session());
+
+    let tools = client.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name(), "deploy");
+
+    let mut args = serde_json::Map::new();
+    args.insert("region".into(), "Zürich".into());
+    let result = client.call_tool("deploy", Some(args)).await.unwrap();
+    assert_eq!(text(&result), "done");
+
+    let err = client.read_resource("file:///missing").await.unwrap_err();
+    assert!(matches!(
+        err,
+        RequestError::Server {
+            method: "resources/read",
+            error,
+        } if error.code == -32602 && error.message == "Unknown resource"
+    ));
+
+    assert_eq!(close(transport, client).await, SessionClose::NoSession);
+
+    let requests = server.requests();
+    let methods: Vec<String> = requests
+        .iter()
+        .map(|r| r.rpc_method().unwrap_or_else(|| r.method.clone()))
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "initialize",
+            "server/discover",
+            "tools/list",
+            "tools/call",
+            "resources/read",
+        ]
+    );
+    assert_eq!(requests[0].header("mcp-method"), None);
+    for req in &requests[1..] {
+        assert_eq!(req.header("mcp-protocol-version"), Some("2026-07-28"));
+        assert_eq!(req.header("mcp-method"), req.rpc_method().as_deref());
+        assert_eq!(req.header("mcp-session-id"), None);
+    }
+    assert_eq!(requests[3].header("mcp-name"), Some("deploy"));
+    assert_eq!(
+        requests[3].header("mcp-param-region"),
+        Some("=?base64?WsO8cmljaA==?=")
+    );
+    assert_eq!(requests[4].header("mcp-name"), Some("file:///missing"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stateless_http_drops_session_from_stateless_initialize_answer() {
+    let server = Server::start(handler(
+        |request: Request, responder: Responder| async move {
+            if request.rpc_method().as_deref() == Some("initialize") {
+                let id = request.json()["id"].clone();
+                responder
+                    .json(
+                        &[("mcp-session-id", "session-1")],
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2026-07-28",
+                                "capabilities": {},
+                                "serverInfo": {"name": "s", "version": "1"}
+                            }
+                        }),
+                    )
+                    .await;
+                return;
+            }
+            stateless_protocol(request, responder).await;
+        },
+    ))
+    .await;
+    let (transport, client, _events) = connect(http(&server)).await;
+    assert!(client.is_stateless());
+    assert!(!transport.has_session());
+    let _ = client.list_tools().await.unwrap();
+    assert_eq!(close(transport, client).await, SessionClose::NoSession);
+    let requests = server.requests();
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|req| req.header("mcp-session-id").is_none())
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stateless_http_reports_401_on_discover_after_stateless_rejection() {
+    let server = Server::start(handler(
+        |request: Request, responder: Responder| async move {
+            if request.rpc_method().as_deref() == Some("initialize") {
+                let id = request.json()["id"].clone();
+                let bytes = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32020, "message": "Missing MCP-Protocol-Version header"}
+                })
+                .to_string()
+                .into_bytes();
+                responder
+                    .send(400, &[("content-type", "application/json")], &bytes)
+                    .await;
+                return;
+            }
+            responder
+                .send(
+                    401,
+                    &[(
+                        "www-authenticate",
+                        r#"Bearer resource_metadata="https://example.com/meta""#,
+                    )],
+                    b"",
+                )
+                .await;
+        },
+    ))
+    .await;
+    let (transport, error) = connect_error(http(&server)).await;
+    assert!(matches!(
+        error,
+        ConnectError::Initialize(RequestError::Closed(CloseReason::Receive {
+            kind: std::io::ErrorKind::PermissionDenied,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        transport.failure(),
+        Some(HttpError::AuthorizationRequired { status: 401, .. })
+    ));
+    bounded("shutdown", transport.shutdown()).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stateless_http_subscription_and_cancellation_do_not_resume_or_post_cancelled() {
+    let stream_closed = Arc::new(Notify::new());
+    let stream_closed_handler = stream_closed.clone();
+    let server = Server::start(handler(
+        move |request: Request, mut responder: Responder| {
+            let stream_closed = stream_closed_handler.clone();
+            async move {
+                match request.rpc_method().as_deref() {
+                    Some("subscriptions/listen") => {
+                        let id = request.json()["id"].clone();
+                        let meta = json!({"io.modelcontextprotocol/subscriptionId": id});
+                        let ack = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/subscriptions/acknowledged",
+                            "params": {"_meta": meta, "notifications": {"toolsListChanged": true}}
+                        });
+                        let changed = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/tools/list_changed",
+                            "params": {"_meta": meta}
+                        });
+                        let _ = responder
+                            .head(200, &[("content-type", "text/event-stream")])
+                            .await;
+                        let chunk = format!("data: {ack}\n\ndata: {changed}\n\n");
+                        let _ = responder.write(chunk.as_bytes()).await;
+                        responder.closed().await;
+                        stream_closed.notify_one();
+                    }
+                    Some("tools/call") => {
+                        // Priming event + drop: legacy would resume with GET + Last-Event-ID;
+                        // stateless must fail without resuming.
+                        let _ = responder
+                            .head(200, &[("content-type", "text/event-stream")])
+                            .await;
+                        let _ = responder.write(b"id: 1\nretry: 5\ndata:\n\n").await;
+                    }
+                    _ => stateless_protocol(request, responder).await,
+                }
+            }
+        },
+    ))
+    .await;
+    let (transport, client, _events) = connect(http(&server)).await;
+    let mut changes = client.tool_list_changes();
+
+    let sub = bounded(
+        "listen",
+        client.listen(SubscriptionFilter {
+            tools_list_changed: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bounded("tool change", changes.changed()).await, Some(1));
+    sub.close();
+    bounded("subscription closed", sub.closed()).await.unwrap();
+    bounded("response stream closed", stream_closed.notified()).await;
+
+    // Dropped response stream with event id does not resume on stateless HTTP.
+    let err = client.call_tool("dropped", None).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("MCP response stream failed: stream ended without a response"),
+        "{err}"
+    );
+
+    close(transport, client).await;
+    let requests = server.requests();
+    assert!(requests.iter().all(|r| r.method != "GET"));
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.rpc_method().as_deref() != Some("notifications/cancelled"))
+    );
+    server.stop().await;
 }

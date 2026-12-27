@@ -119,3 +119,138 @@ fn shell_env_puts_the_bin_dir_first_once() {
         env(&[("PATH", "a")])
     );
 }
+
+struct StubOps {
+    chunks: Vec<Vec<u8>>,
+    exit_code: i64,
+}
+
+impl super::BashOperations for StubOps {
+    fn exec<'a>(
+        &'a self,
+        _command: String,
+        _cwd: std::path::PathBuf,
+        options: super::BashExecOptions,
+    ) -> bake_agent::BoxFuture<'a, Result<Option<i64>, super::BashExecError>> {
+        let chunks = self.chunks.clone();
+        let exit_code = self.exit_code;
+        Box::pin(async move {
+            for chunk in chunks {
+                (options.on_data)(&chunk);
+            }
+            Ok(Some(exit_code))
+        })
+    }
+}
+
+fn result_text(result: &bake_agent::AgentToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            bake_ai::UserContentBlock::Text(text) => Some(text.text.as_str()),
+            bake_ai::UserContentBlock::Image(_) => None,
+        })
+        .collect()
+}
+
+/// Pi 1.6.0 #12062 & 1.6.1 #12350: an overlong line (>50KB) followed by a
+/// trailing newline or blank line shows the UTF-8-safe tail and its real size
+/// instead of `(no output)` or `(line is 0B)`.
+#[tokio::test]
+async fn overlong_line_followed_by_blank_line_shows_tail_and_real_size() {
+    let dir = crate::test_support::TempDir::new("bash-overlong-tail");
+    let overlong = format!("{}TAIL_MARKER\n\n", "x".repeat(60 * 1024));
+    let tool = super::create_bash_tool(
+        dir.path(),
+        super::BashToolOptions {
+            operations: Some(std::sync::Arc::new(StubOps {
+                chunks: vec![overlong.into_bytes()],
+                exit_code: 0,
+            })),
+            spill_directory: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    );
+    let result = (tool.execute)(
+        "call-1".into(),
+        json!({ "command": "echo long" }),
+        None,
+        bake_agent::AgentToolUpdateCallback::ignore(),
+        bake_agent::ToolContext::detached(),
+    )
+    .await
+    .expect("bash result");
+    let text = result_text(&result);
+    assert!(text.contains("TAIL_MARKER"), "{text}");
+    assert!(!text.contains("(no output)"), "{text}");
+    assert!(!text.contains("(line is 0B)"), "{text}");
+    assert!(text.contains("of line 1 (line is 60.0KB)"), "{text}");
+}
+
+/// Pi 1.6.1 #10585: a spill temp-file creation failure does not poison the
+/// accumulator or discard the in-memory tail and exit code; it reports
+/// `fullOutputError` in details, `full_output_error` in structured_content,
+/// and the reason in the truncation notice.
+#[tokio::test]
+async fn spill_failure_preserves_tail_exit_code_and_reports_error() {
+    let dir = crate::test_support::TempDir::new("bash-spill-fail");
+    // Over 200KB so the rolling tail drops bytes and `read_full_output` marks
+    // `truncated = true` with an omission marker.
+    let mut payload = String::new();
+    for index in 0..20_000 {
+        payload.push_str(&format!("line-{index:05}\n"));
+    }
+    let tool = super::create_bash_tool(
+        dir.path(),
+        super::BashToolOptions {
+            operations: Some(std::sync::Arc::new(StubOps {
+                chunks: vec![payload.into_bytes()],
+                exit_code: 7,
+            })),
+            spill_directory: Some(dir.join("missing-parent").join("nested")),
+            ..Default::default()
+        },
+    );
+    let result = (tool.execute)(
+        "call-2".into(),
+        json!({ "command": "failing-cmd" }),
+        None,
+        bake_agent::AgentToolUpdateCallback::ignore(),
+        bake_agent::ToolContext::detached(),
+    )
+    .await
+    .expect("bash result");
+    assert!(result.is_error);
+    let text = result_text(&result);
+    assert!(text.contains("line-19999"), "{text}");
+    assert!(text.contains("Could not save the full output:"), "{text}");
+    assert!(text.contains("Command exited with code 7"), "{text}");
+    let details = result.details.expect("details");
+    assert!(details.get("fullOutputPath").is_none(), "{details:?}");
+    assert!(
+        details["fullOutputError"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{details:?}"
+    );
+    let structured = result.structured_content.expect("structured");
+    assert_eq!(structured["exit_code"], json!(7));
+    assert_eq!(structured["truncated"], json!(true));
+    assert!(
+        structured.get("full_output_path").is_none(),
+        "{structured:?}"
+    );
+    assert!(
+        structured["full_output_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{structured:?}"
+    );
+    assert!(
+        structured["output"]
+            .as_str()
+            .is_some_and(|s| s.contains("bytes omitted") && s.contains("line-19999")),
+        "{structured:?}"
+    );
+}

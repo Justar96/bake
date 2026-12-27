@@ -86,6 +86,7 @@ pub const LIVE_CATALOG: &[Command] = &[
         Some("[context]"),
         "Show this session's details or context",
     ),
+    command("mcp", None, "Show configured MCP servers and status"),
     command("name", Some("[name]"), "Name this session"),
     command("new", None, "Start a new session"),
     command("resume", None, "Resume a saved session from this directory"),
@@ -479,6 +480,9 @@ mod tests {
         let session = LIVE_CATALOG.iter().find(|c| c.name == "session").unwrap();
         assert!(!requires_input(session));
         assert_eq!(usage("/session ", LIVE_CATALOG), Some(*session));
+        let mcp = LIVE_CATALOG.iter().find(|c| c.name == "mcp").unwrap();
+        assert!(!requires_input(mcp));
+        assert_eq!(usage("/mcp ", LIVE_CATALOG), None);
     }
 
     fn names(found: Option<Vec<Command>>) -> Option<Vec<&'static str>> {

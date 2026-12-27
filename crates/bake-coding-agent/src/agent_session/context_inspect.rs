@@ -88,7 +88,8 @@ pub(super) fn assemble_prompt_and_tools(
         active.extend(mcp.tools());
     }
     // The active `codemode` tool's descriptions and hidden declarations;
-    // without it, the tools as they are. Pure: does not mutate `codemode`.
+    // without it, `codemode`-only MCP tools are omitted and other tools stay
+    // as they are. Pure: does not mutate `codemode`.
     let loadout = {
         let settings = read_settings(inputs.settings);
         let mode = profile.codemode_mode.unwrap_or(settings.codemode_mode);
@@ -168,8 +169,8 @@ impl AgentSession {
             .map(|(name, body)| (name.clone(), tokens_usize(body)))
             .collect();
         // Provider requests withhold only `hidden_declarations` (from
-        // `codemode.mode = only`); `prompt_options.hidden_tools` suppresses
-        // system-prompt rules only.
+        // `codemode.mode = only` or `codemode`-only MCP tools);
+        // `prompt_options.hidden_tools` suppresses system-prompt rules only.
         let direct: Vec<&Arc<AgentTool>> = prepared
             .active_tools
             .iter()

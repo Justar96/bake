@@ -250,6 +250,10 @@ pub struct ToolCall {
     /// OpenAI Responses namespace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// Set when the model's complete arguments text was not a valid JSON
+    /// object (`arguments` is then `{}`). Tool validation fails with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments_error: Option<String>,
 }
 
 /// Text or image content, as user messages and tool results carry it.
@@ -1015,6 +1019,18 @@ pub enum SessionAffinityFormat {
     Openrouter,
 }
 
+/// Controls whether `prompt_cache_key` is sent on OpenAI-compatible requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptCacheKeyMode {
+    /// Keep each API's default auto-detection.
+    Auto,
+    /// Send `prompt_cache_key` whenever caching is active.
+    Enabled,
+    /// Never send `prompt_cache_key`.
+    Disabled,
+}
+
 /// The compatibility settings of the three ported protocols. Pi types them
 /// per API (`OpenAICompletionsCompat`, `OpenAIResponsesCompat`,
 /// `AnthropicMessagesCompat`); their JSON is one object of optional members,
@@ -1040,6 +1056,10 @@ pub struct ModelCompat {
     pub requires_tool_result_name: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_assistant_after_tool_result: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_non_null_assistant_content: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_tools_with_tool_history: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_thinking_as_text: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1075,6 +1095,8 @@ pub struct ModelCompat {
     pub send_session_affinity_headers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_affinity_format: Option<SessionAffinityFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key_mode: Option<PromptCacheKeyMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_long_cache_retention: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

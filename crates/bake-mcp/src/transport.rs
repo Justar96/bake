@@ -21,6 +21,8 @@ use std::num::NonZeroUsize;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::protocol::ProtocolVersion;
+
 /// The default limit of one message's bytes, as in Pi
 /// (`DEFAULT_MAX_MESSAGE_BYTES`, 16 MiB).
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -44,6 +46,27 @@ pub trait MessageSender: Send + 'static {
     /// order, and does not drop a send it started except when a shutdown's
     /// deadline passes.
     fn send(&mut self, message: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Whether this transport carries HTTP headers (`Mcp-Param-*`). Default:
+    /// `false`.
+    fn sends_headers(&self) -> bool {
+        false
+    }
+
+    /// Inform the transport of the active protocol version (for example,
+    /// [`ProtocolVersion::V2026_07_28`] for stateless HTTP). Default: no-op.
+    fn set_protocol_version(&mut self, _version: ProtocolVersion) {}
+
+    /// Write one whole message with extra per-request headers (such as
+    /// `Mcp-Param-*` on stateless HTTP). Transports that do not carry headers
+    /// ignore them.
+    fn send_with_headers(
+        &mut self,
+        message: &[u8],
+        _headers: &[(String, String)],
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        self.send(message)
+    }
 
     /// Flush and end the stream, telling the server no more messages come.
     /// The client calls it once, at shutdown, under the shutdown deadline.

@@ -1,11 +1,10 @@
 //! The Anthropic Messages protocol (`anthropic-messages`).
 //!
-//! Ported from Pi `packages/ai/src/api/anthropic-messages.ts` (v1.1.0):
+//! Ported from Pi `packages/ai/src/api/anthropic-messages.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`):
 //! request building, message and tool conversion, beta features, prompt
 //! caching, thinking, the raw SSE event decoder, event assembly, usage, stop
-//! reasons, and errors. The placement of held system updates and the root
-//! definitions kept in non-strict tool schemas follow v1.5.2
-//! (`b4afdddf44e059c67ccf5097e5317d913521b470`). The request goes to
+//! reasons, and errors. The request goes to
 //! `{baseUrl}/v1/messages?beta=true` with the headers `@anthropic-ai/sdk`'s
 //! `beta.messages.create` sends.
 //!
@@ -44,7 +43,7 @@ use crate::utils::abort::is_aborted;
 use crate::utils::error_body::ProviderError;
 use crate::utils::event_stream::{AssistantMessageEventSender, AssistantMessageEventStream};
 use crate::utils::json_parse::{
-    StreamingJsonObject, parse_json_with_repair, parse_streaming_json_object,
+    StreamingJsonObject, parse_json_with_repair, parse_tool_call_arguments,
 };
 use crate::utils::sse::ServerSentEvent;
 use crate::utils::text::{get_system_message_text, render_system_message_update};
@@ -413,7 +412,7 @@ pub fn convert_messages(
 }
 
 fn is_strict_unsupported_keyword(key: &str, value: &Value) -> bool {
-    const UNSUPPORTED: [&str; 11] = [
+    const UNSUPPORTED: [&str; 12] = [
         "minimum",
         "maximum",
         "exclusiveMinimum",
@@ -425,6 +424,8 @@ fn is_strict_unsupported_keyword(key: &str, value: &Value) -> bool {
         "maxContains",
         "minProperties",
         "maxProperties",
+        // Non-JSON-Schema OpenAPI keyword rejected by Anthropic strict mode.
+        "nullable",
     ];
     const FORMATS: [&str; 10] = [
         "date-time",
@@ -492,13 +493,15 @@ pub fn convert_tools(
                     .cloned()
                     .unwrap_or_else(|| json!([])),
             );
-            // Pi v1.5.2 (#9557): shared definitions stay, so property
-            // `$ref`s still resolve. Other root keywords stay out:
+            // Keep the declared dialect so nested keywords (such as Draft 7
+            // tuple items) are read correctly, shared definitions for property
+            // `$ref`s, and `additionalProperties` for extra arguments (Pi
+            // v1.6.0 #12067, v1.6.1 #12212). Other root keywords stay out:
             // Anthropic rejects a root `anyOf`, `oneOf`, or `allOf` with a
             // 400.
-            for key in ["$defs", "definitions"] {
-                if let Some(definitions) = parameters.get(key) {
-                    input_schema.insert(key.into(), definitions.clone());
+            for key in ["additionalProperties", "$schema", "$defs", "definitions"] {
+                if let Some(value) = parameters.get(key) {
+                    input_schema.insert(key.into(), value.clone());
                 }
             }
             let mut converted = Map::new();
@@ -741,6 +744,13 @@ pub fn map_stop_reason(
         "sensitive" => (
             StopReason::Error,
             Some("Provider stopped with: sensitive".to_owned()),
+        ),
+        "schema_enforcement_failed" => (
+            StopReason::Error,
+            Some(
+                "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again"
+                    .to_owned(),
+            ),
         ),
         other => return Err(format!("Unhandled stop reason: {other}")),
     })
@@ -1036,7 +1046,10 @@ impl AnthropicStreamProcessor {
                         });
                     }
                     Some(AssistantContentBlock::ToolCall(call)) => {
-                        call.arguments = parse_streaming_json_object(Some(partial_json.text()));
+                        let (arguments, arguments_error) =
+                            parse_tool_call_arguments(Some(partial_json.text()));
+                        call.arguments = arguments;
+                        call.arguments_error = arguments_error;
                         let tool_call = call.clone();
                         self.emit(sender, |partial| AssistantMessageEvent::ToolCallEnd {
                             content_index: index,

@@ -60,6 +60,7 @@ pub fn faux_tool_call(
         },
         thought_signature: None,
         namespace: None,
+        arguments_error: None,
     })
 }
 

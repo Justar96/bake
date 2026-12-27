@@ -1,7 +1,7 @@
 //! Agent-level retry of transient provider failures.
 //!
-//! Ported from Pi `packages/ai/src/utils/retry.ts` (v1.1.0; classifiers from
-//! v1.5.2, `b4afdddf44e059c67ccf5097e5317d913521b470`): the retryable and
+//! Ported from Pi `packages/ai/src/utils/retry.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`): the retryable and
 //! non-retryable classifiers, the backoff, and `retryAssistantCall`. Pi's
 //! callbacks may be asynchronous; here one synchronous observer receives
 //! each [`RetryEvent`].
@@ -29,6 +29,10 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERRORS: &[&str] = &[
     // Zhipu/Z.ai code 1308: the plan's usage cap, sent as HTTP 429; it
     // resets after hours. Pi's `"?1308(?![0-9])` without lookahead.
     r#""code"\s*:\s*"?1308(?:[^0-9]|$)"#,
+    // Google AI Ultra plan limits (Pi v1.12.0).
+    r"reached (?:your monthly|today's) .*?(?:allowance|limit)",
+    "Monthly Google AI Ultra allowance reached",
+    "is not available on the Google AI Ultra plan",
 ];
 
 const RETRYABLE_PROVIDER_ERRORS: &[&str] = &[
@@ -37,29 +41,40 @@ const RETRYABLE_PROVIDER_ERRORS: &[&str] = &[
     "servers are currently busy",
     "currently experiencing high demand",
     "model is at capacity",
+    "admission ceiling",
     "rate.?limit",
     "too many requests",
+    "^throttling error:",
+    "rate increased too quickly",
     // Pi's `(?<![a-z0-9])...(?![a-z0-9])`: the regex crate has no
-    // lookaround, and only whether it matches is read.
-    "(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524)(?:[^a-z0-9]|$)",
+    // lookaround, and only whether it matches is read. 520, 524, and 525 are
+    // Cloudflare's.
+    "(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524|525)(?:[^a-z0-9]|$)",
     "service.?(?:is.?)?(?:temporarily.?)?unavailable",
+    "provider.?(?:is.?)?temporarily.?unavailable",
     "server.?error",
     "internal.?error",
     "provider.?returned.?(?:an.?)?error",
+    r#""type"\s*:\s*"api_error""#,
     "exceeded request buffer limit while retrying upstream",
     "unable to forward upstream",
     "upstream.?request.?failed",
     "upstream_stream_read_error",
     "stream was interrupted",
     "http/?2 stream failed",
+    "upstream.?sse.?stream.?failed",
     "network.?error",
     "connection.?error",
     "connection.?refused",
     "connection.?lost",
+    "connection.?closed",
     "other side closed",
     "fetch failed",
     "request to \\S+ failed, reason:",
     "getaddrinfo",
+    // Bare socket error codes, not part of a longer identifier (Pi #12128).
+    "(?:^|[^a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?:[^a-z0-9_]|$)",
+    "connection reset by peer",
     "ENOTFOUND",
     "EAI_AGAIN",
     "upstream.?connect",
@@ -71,20 +86,31 @@ const RETRYABLE_PROVIDER_ERRORS: &[&str] = &[
     "timed? out",
     "timeout",
     "terminated",
+    "schema_enforcement_failed",
     "websocket.?closed",
     "websocket.?error",
+    "websocket.?connection.?limit.?reached",
     "ended without",
     "stream ended before message_stop",
     "stream ended before a terminal response event",
     "whitespace characters after the arguments of tool call",
     "http2 request did not get a response",
+    "provider finish_reason: error",
+    "provider stopped with: error",
+    "provider stopped with: malformed_response",
+    "returned an empty response",
+    "stopped before completing the response",
     "stream disconnected before completion",
     "cut short after the reply had begun",
+    "ended the response before it was complete",
+    "connection to the provider was reset",
+    "reported a failure while generating the response",
     "pending stream has been canceled",
     "retry delay",
     "you can retry your request",
     "try your request again",
     "please retry your request",
+    "repeat the request later",
     "ResourceExhausted",
     "subscription_sharing_usage_unavailable",
     "subscription_sharing_user_unavailable",
@@ -363,6 +389,30 @@ mod tests {
             "invalid SSE data JSON: Unexpected end of JSON input",
             "503",
             "HTTP 503: unavailable",
+            // Pi v1.6-v1.12 retryable patterns
+            "525 status code (no body)",
+            "Connection closed.",
+            "read ECONNRESET",
+            "write EPIPE",
+            "connect ETIMEDOUT 1.2.3.4:443",
+            "connection reset by peer",
+            "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Unable to complete this request right now.\"}}",
+            "Provider finish_reason: error",
+            "Provider stopped with: error",
+            "Provider stopped with: MALFORMED_RESPONSE",
+            "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)",
+            "Upstream error from Relace: The model stopped before completing the response.",
+            "Your request rate increased too quickly",
+            "waited 73.4s in queue, reaching this model's admission ceiling of 60s",
+            "Unable to process request. Repeat the request later.",
+            "upstream_error: upstream SSE stream failed",
+            "The provider is temporarily unavailable. Retry shortly.",
+            "The provider ended the response before it was complete.",
+            "The connection to the provider was reset.",
+            "The provider reported a failure while generating the response.",
+            "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again",
+            "Responses websocket connection limit reached",
+            "Throttling error: Rate exceeded",
         ] {
             assert!(is_retryable_assistant_error(&error(text)), "{text}");
         }
@@ -378,6 +428,12 @@ mod tests {
             // are that message and the code without quotes.
             "429 {\"code\":\"1308\",\"message\":\"已达到 5 小时的使用上限。\"}",
             "429 {\"error\":{\"code\": 1308, \"message\":\"Usage limit reached\"}}",
+            // Pi v1.12.0 non-retryable Google AI Ultra limits & identifier boundary checks
+            "429 You have reached your monthly token allowance for this plan",
+            "429 Monthly Google AI Ultra allowance reached",
+            "429 This model is not available on the Google AI Ultra plan",
+            "400 custom_ECONNRESET_handler failed",
+            "400 provider unavailable: unknown route",
         ] {
             assert!(!is_retryable_assistant_error(&error(text)), "{text}");
         }

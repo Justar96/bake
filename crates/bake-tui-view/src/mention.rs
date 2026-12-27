@@ -1,6 +1,13 @@
 //! `@` file mentions: the token at the caret, the text a chosen path puts in
 //! the draft, and the file menu's choices.
 //!
+//! Aligned with Pi v1.12.0 (`145f6b3a1f9239e82e587ad60a17290227ae1b55`,
+//! Pi 1.11.0 #12758): `@` opens the file search, and completing a file inserts
+//! the plain path without a leading `@` (quoted when it contains whitespace or
+//! was opened with a quote) so models do not copy `@` into tool paths.
+//! Completing a directory keeps the `@` trigger in the draft while descending
+//! into it.
+//!
 //! Discovery is the terminal owner's: the
 //! view asks for a query with [`crate::state::Effect::FindFiles`] and lists
 //! what comes back for it. Paths only; no file is read.
@@ -67,26 +74,37 @@ pub fn active_at_token(draft: &str, caret: usize) -> Option<AtToken> {
     })
 }
 
-/// The mention a chosen path puts in the draft: `@path`, or `@"path"` when
-/// it holds whitespace or the token opened with a quote. A directory ends in
-/// `/` and leaves a quote open to descend further. `None` for a path the
+/// The plain path a chosen candidate formats to (without a leading `@`,
+/// matching Pi 1.11.0 #12758): `path`, or `"path"` when it holds whitespace,
+/// the token opened with a quote, or a single-segment absolute path like
+/// `/export` could read as a slash command. A path starting with `!` is
+/// prefixed with `./` so it cannot read as a shell command. A directory ends
+/// in `/` and leaves a quote open to descend further. `None` for a path the
 /// grammar cannot carry: one with a control character or a `"`.
 pub fn format(candidate: &Candidate, keep_quote: bool) -> Option<String> {
     let directory = candidate.kind == PathKind::Directory;
-    let path = if directory {
+    let raw_path = if directory {
         format!("{}/", candidate.path)
     } else {
         candidate.path.clone()
     };
-    if path.chars().any(|c| c.is_control() || c == '"') {
+    if raw_path.chars().any(|c| c.is_control() || c == '"') {
         return None;
     }
-    Some(if !keep_quote && !path.contains(char::is_whitespace) {
-        format!("@{path}")
-    } else if directory {
-        format!("@\"{path}")
+    let path = if !directory && raw_path.starts_with('!') {
+        format!("./{raw_path}")
     } else {
-        format!("@\"{path}\"")
+        raw_path
+    };
+    let single_segment_abs =
+        !directory && path.starts_with('/') && path.len() > 1 && !path[1..].contains('/');
+    let needs_quote = keep_quote || path.contains(char::is_whitespace) || single_segment_abs;
+    Some(if !needs_quote {
+        path
+    } else if directory {
+        format!("\"{path}")
+    } else {
+        format!("\"{path}\"")
     })
 }
 
@@ -143,8 +161,10 @@ pub fn choices(draft: &str, token: &AtToken, end: usize, found: &[Candidate]) ->
 }
 
 /// The draft with `start..end` replaced by `mention`. A directory keeps the
-/// caret at its `/`, closing a quote after it; a file is followed by a space
-/// unless whitespace already follows, and the caret goes past it.
+/// leading `@` and places the caret at its `/`, closing a quote after it, so
+/// the `@` file menu stays open to descend further. A file inserts the plain
+/// path without `@`, followed by a space unless whitespace already follows,
+/// and the caret goes past it.
 fn replace(
     draft: &str,
     start: usize,
@@ -152,12 +172,13 @@ fn replace(
     mention: &str,
     directory: bool,
 ) -> (String, usize) {
-    let prefix = format!("{}{mention}", &draft[..start]);
     let suffix = &draft[end..];
     if directory {
-        let close = if mention.starts_with("@\"") { "\"" } else { "" };
+        let prefix = format!("{}@{mention}", &draft[..start]);
+        let close = if mention.starts_with('"') { "\"" } else { "" };
         return (format!("{prefix}{close}{suffix}"), prefix.len());
     }
+    let prefix = format!("{}{mention}", &draft[..start]);
     let separator = if suffix.starts_with(char::is_whitespace) {
         ""
     } else {
@@ -222,15 +243,22 @@ mod tests {
 
     #[test]
     fn a_path_formats_as_the_grammar_carries_it() {
-        assert_eq!(format(&file("src/main.rs"), false).unwrap(), "@src/main.rs");
-        assert_eq!(format(&dir("src"), false).unwrap(), "@src/");
+        assert_eq!(format(&file("src/main.rs"), false).unwrap(), "src/main.rs");
+        assert_eq!(format(&dir("src"), false).unwrap(), "src/");
         assert_eq!(
             format(&file("my docs/a.md"), false).unwrap(),
-            "@\"my docs/a.md\""
+            "\"my docs/a.md\""
         );
-        assert_eq!(format(&dir("my docs"), false).unwrap(), "@\"my docs/");
+        assert_eq!(format(&dir("my docs"), false).unwrap(), "\"my docs/");
         // An opened quote is kept even when not needed.
-        assert_eq!(format(&file("a.md"), true).unwrap(), "@\"a.md\"");
+        assert_eq!(format(&file("a.md"), true).unwrap(), "\"a.md\"");
+        // Paths that could be parsed as shell or slash commands are disambiguated.
+        assert_eq!(format(&file("!date"), false).unwrap(), "./!date");
+        assert_eq!(format(&file("/export"), false).unwrap(), "\"/export\"");
+        assert_eq!(
+            format(&file("@types/global.d.ts"), false).unwrap(),
+            "@types/global.d.ts"
+        );
         assert_eq!(format(&file("say\"hi"), false), None);
         assert_eq!(format(&file("line\nbreak"), false), None);
     }
@@ -242,16 +270,16 @@ mod tests {
         let end = token_end(draft, 7, &at).unwrap();
         assert_eq!(end, 8);
         let made = choices(draft, &at, end, &[file("src/main.rs"), dir("src")]);
-        // A file gets the existing space and the caret after it.
-        assert_eq!(made[0].draft, "read @src/main.rs and");
-        assert_eq!(made[0].caret, "read @src/main.rs ".len());
-        // A directory leaves the caret on its slash to keep completing.
+        // A file inserts the plain path without `@` and steps past the space.
+        assert_eq!(made[0].draft, "read src/main.rs and");
+        assert_eq!(made[0].caret, "read src/main.rs ".len());
+        // A directory keeps `@` and leaves the caret on its slash to keep completing.
         assert_eq!(made[1].draft, "read @src/ and");
         assert_eq!(made[1].caret, "read @src/".len());
         // At the end of the draft a file adds its space.
         let at = active_at_token("@a", 2).unwrap();
         let made = choices("@a", &at, token_end("@a", 2, &at).unwrap(), &[file("a.md")]);
-        assert_eq!((made[0].draft.as_str(), made[0].caret), ("@a.md ", 6));
+        assert_eq!((made[0].draft.as_str(), made[0].caret), ("a.md ", 5));
     }
 
     #[test]
@@ -263,7 +291,7 @@ mod tests {
         let made = choices(draft, &at, 7, &[dir("my docs"), file("my docs.md")]);
         assert_eq!(made[0].draft, "@\"my docs/\" next");
         assert_eq!(made[0].caret, "@\"my docs/".len());
-        assert_eq!(made[1].draft, "@\"my docs.md\" next");
+        assert_eq!(made[1].draft, "\"my docs.md\" next");
         // Past the closing quote the mention is finished.
         let draft = "@\"ab\"";
         let at = active_at_token(draft, draft.len()).unwrap();

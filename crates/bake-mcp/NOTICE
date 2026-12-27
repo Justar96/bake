@@ -4,10 +4,14 @@ Bake's own changes are under the workspace's MIT license.
 ================================================================================
 Pi (packages/mcp)
 https://github.com/earendil-works/pi
-Release v1.3.0, revision 71023aec1546d6d677a65669c5665c0927ce0dd0.
-Ported: the JSON-RPC message shapes and checks of src/protocol/jsonrpc.ts, the
-protocol versions and initialize, tool, and tool-result shapes of
-src/protocol/types.ts and src/protocol/content.ts, the resource, resource
+Release v1.3.0, revision 71023aec1546d6d677a65669c5665c0927ce0dd0, and
+release v1.12.0, revision 145f6b3a1f9239e82e587ad60a17290227ae1b55.
+Ported: the JSON-RPC message shapes and checks of src/protocol/jsonrpc.ts
+(including normalizeOwnRequestId from v1.12.0), the protocol versions,
+protocol mode, and initialize, tool, and tool-result shapes of
+src/protocol/types.ts and src/protocol/content.ts, the stateless 2026-07-28
+wire rules of src/protocol/stateless.ts and HTTP header mirroring/validation
+of src/protocol/http-headers.ts (v1.12.0), the resource, resource
 template, and resource-contents shapes and their checks of
 src/protocol/types.ts and src/client.ts (isResource, isResourceTemplate,
 toResource, toResourceTemplate, validateListPage, and

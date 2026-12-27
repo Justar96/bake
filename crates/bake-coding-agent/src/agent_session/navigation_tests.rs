@@ -229,6 +229,48 @@ async fn the_leaf_is_a_no_op_and_a_missing_target_changes_nothing() {
     assert_eq!(session.leaf_id(), Some(leaf));
     assert_eq!(lock(&session.session).entry_count(), count);
     assert_eq!(live_texts(&session).len(), 4);
+
+    // Pi v1.8.0 #12576: selecting a user or custom message that IS the current
+    // leaf moves to its parent and puts its text in the editor instead of no-op.
+    let parent_before_user = session.leaf_id();
+    let leaf_user_id = lock(&session.session)
+        .append_message(crate::session::AgentMessage::from_json(
+            serde_json::json!({
+                "role": "user",
+                "content": "leaf user prompt",
+                "timestamp": 100
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ))
+        .expect("append leaf user");
+    assert_eq!(session.leaf_id().as_deref(), Some(leaf_user_id.as_str()));
+    let navigated = session
+        .navigate_tree(&leaf_user_id, TreeNavigationOptions::default(), None)
+        .await
+        .expect("leaf user navigation");
+    assert!(navigated.moved);
+    assert_eq!(navigated.editor_text.as_deref(), Some("leaf user prompt"));
+    assert_eq!(session.leaf_id(), parent_before_user);
+
+    let leaf_custom_id = lock(&session.session)
+        .append_custom_message_entry(
+            "note",
+            bake_ai::UserContent::Text("leaf custom prompt".into()),
+            true,
+            None,
+        )
+        .expect("append leaf custom");
+    assert_eq!(session.leaf_id().as_deref(), Some(leaf_custom_id.as_str()));
+    let navigated = session
+        .navigate_tree(&leaf_custom_id, TreeNavigationOptions::default(), None)
+        .await
+        .expect("leaf custom navigation");
+    assert!(navigated.moved);
+    assert_eq!(navigated.editor_text.as_deref(), Some("leaf custom prompt"));
+    assert_eq!(session.leaf_id(), parent_before_user);
+
     session.shutdown().await;
     assert!(
         session

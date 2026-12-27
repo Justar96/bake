@@ -1,7 +1,8 @@
 //! Runs one codemode script, Pi v1.3.0's
 //! `src/extensions/codemode/execute.ts` (MIT; see the crate's `NOTICE`)
 //! without the `models` globals, with v1.4.0's queue for a free script
-//! slot.
+//! slot and v1.12.0 (`145f6b3a1f9239e82e587ad60a17290227ae1b55`) discovery
+//! refinements.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
@@ -676,10 +677,10 @@ fn is_namespace_name(namespace: &CodemodeNamespace, query: &str) -> bool {
 }
 
 /// The tools a script may call and what it sees of them.
-struct Catalog {
-    tools: Vec<Arc<AgentTool>>,
-    samples: HashMap<String, String>,
-    host: Option<Arc<dyn CodemodeHost>>,
+pub(super) struct Catalog {
+    pub(super) tools: Vec<Arc<AgentTool>>,
+    pub(super) samples: HashMap<String, String>,
+    pub(super) host: Option<Arc<dyn CodemodeHost>>,
 }
 
 impl Catalog {
@@ -696,7 +697,7 @@ impl Catalog {
 
     /// Pi's discovery globals: `searchTools()`, `describeTool()`, and
     /// `describeNamespace()`, each given its arguments as an array.
-    fn answer_global(&self, name: &str, args: Option<&Value>) -> CallResult {
+    pub(super) fn answer_global(&self, name: &str, args: Option<&Value>) -> CallResult {
         let args: &[Value] = args.and_then(Value::as_array).map_or(&[], Vec::as_slice);
         let arg = |index: usize| args.get(index).filter(|value| !value.is_null());
         match name {
@@ -729,23 +730,31 @@ impl Catalog {
                         return Err(CallError::new("searchTools() namespace must be a string"));
                     }
                 };
+                let wanted_namespace = namespace.filter(|wanted| !wanted.is_empty());
                 let documents: Vec<_> = self
                     .tools
                     .iter()
                     .filter_map(|tool| {
                         let tool_namespace = self.namespace(&tool.name);
-                        if let Some(wanted) = namespace.filter(|wanted| !wanted.is_empty())
+                        if let Some(wanted) = wanted_namespace
                             && !tool_namespace
                                 .as_ref()
                                 .is_some_and(|known| is_namespace_name(known, wanted))
                         {
                             return None;
                         }
+                        // Within one namespace its text is left out: every candidate shares
+                        // it, so its words would match every tool instead of telling them apart.
+                        let indexed_namespace = if wanted_namespace.is_some() {
+                            None
+                        } else {
+                            tool_namespace.as_ref().map(|known| &known.namespace)
+                        };
                         Some(create_tool_search_document(
                             &tool.name,
                             &tool.description,
                             Some(&tool.parameters),
-                            tool_namespace.as_ref().map(|known| &known.namespace),
+                            indexed_namespace,
                         ))
                     })
                     .collect();

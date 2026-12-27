@@ -1,5 +1,6 @@
 //! Drives one QuickJS VM through one script on the run's thread; ported from
 //! Pi v1.3.0's `packages/codemode/src/runtime/vm.ts` (MIT, see `NOTICE`),
+//! updated through Pi v1.12.0 (`145f6b3a1f9239e82e587ad60a17290227ae1b55`),
 //! with `quickjs-wasi`'s `QuickJS.create` (MIT) for the VM's setup.
 //!
 //! The contract is `vm.ts`'s:
@@ -53,7 +54,7 @@ const PRELUDE_FILE: &str = "codemode-prelude.js";
 const SCRIPT_FILE: &str = "codemode.js";
 /// What precedes the script on its first line. The prelude's
 /// `SCRIPT_PREFIX_COLUMNS` is its length.
-pub(crate) const SCRIPT_PREFIX: &str = "(async (tools, console) => {";
+pub(crate) const SCRIPT_PREFIX: &str = "(async () => {";
 
 /// `stack` with each position on the script's first line moved left by the
 /// prefix's length, as the prelude's `scriptPosition` moves them.
@@ -625,9 +626,9 @@ mod tests {
     fn script_positions_moves_only_first_line_columns_by_the_prefix() {
         assert_eq!(
             script_positions(
-                "SyntaxError: x\n    at codemode.js:1:39\n    at f (codemode.js:12:39)"
+                "SyntaxError: x\n    at codemode.js:1:25\n    at f (codemode.js:12:25)"
             ),
-            "SyntaxError: x\n    at codemode.js:1:11\n    at f (codemode.js:12:39)"
+            "SyntaxError: x\n    at codemode.js:1:11\n    at f (codemode.js:12:25)"
         );
         // Never below column 1, and text that is not a position is kept.
         assert_eq!(

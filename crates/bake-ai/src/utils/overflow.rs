@@ -1,8 +1,7 @@
 //! Context-overflow detection.
 //!
-//! Ported from Pi `packages/ai/src/utils/overflow.ts` (v1.1.0; the HTTP 413
-//! pattern from v1.4.0; LiteLLM's pre-call check from v1.5.2,
-//! `b4afdddf44e059c67ccf5097e5317d913521b470`), patterns included. See that
+//! Ported from Pi `packages/ai/src/utils/overflow.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`), patterns included. See that
 //! file for the provider each pattern comes from.
 
 use std::sync::LazyLock;
@@ -14,7 +13,11 @@ use crate::types::{AssistantMessage, StopReason};
 const OVERFLOW_PATTERN_SOURCES: &[&str] = &[
     r"prompt (?:is )?too long",
     r"prompt exceeds max length",
-    r"request_too_large",
+    // Anthropic request byte-size error code, not a longer identifier
+    // (Pi v1.6.1, #12343). Rust's regex crate has no lookaround.
+    r"(?:^|[^a-z0-9_])request_too_large(?:[^a-z0-9_]|$)",
+    // OpenCode Go request byte-size limit, sent as HTTP 400 (Pi v1.8.0, #12625).
+    r"decoded body exceeds \d+ bytes",
     r"input is too long for requested model",
     r"exceeds the context window",
     r"exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",
@@ -198,6 +201,18 @@ mod tests {
                 "ollama",
                 256000,
             ),
+            // v1.6.1, #12343: standalone request_too_large matches
+            (
+                "413 {\"error\":{\"type\":\"request_too_large\",\"message\":\"Request exceeds the maximum size\"}}",
+                "anthropic",
+                200000,
+            ),
+            // v1.8.0, #12625: OpenCode Go decoded body limit
+            (
+                "400: {\"message\":\"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes\"}",
+                "opencode-go",
+                200000,
+            ),
         ];
         for (text, provider, window) in cases {
             assert!(
@@ -215,6 +230,9 @@ mod tests {
             "Service unavailable: The service is temporarily unavailable.",
             "Rate limit exceeded, please retry after 30 seconds.",
             "Too many requests. Please slow down.",
+            // v1.6.1, #12343: request_too_large inside a longer identifier must not match
+            "400 {\"error\":{\"type\":\"plugin_request_too_large\",\"message\":\"Plugin rejected payload\"}}",
+            "400 {\"error\":{\"type\":\"request_too_large_v2\",\"message\":\"Custom error\"}}",
         ] {
             assert!(
                 !is_context_overflow(&error_message(text, "ollama"), Some(200000)),

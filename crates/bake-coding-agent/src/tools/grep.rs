@@ -1,10 +1,9 @@
-//! The `grep` tool, ported from Pi `src/core/tools/grep.ts` (v1.1.0;
-//! `--no-config` from v1.4.0; `glob` relative to `path` from v1.5.2; see
-//! the crate's `NOTICE`): `rg --json` from `PATH`, its matches formatted as
-//! `path:line: text` with `path-line- text` context lines, limited to
-//! `limit` matches and 50 KB, with lines cut to 500 characters. A
-//! directory search runs `rg` inside the directory, so `glob` is matched
-//! from it; a leading `./` in `glob` is dropped.
+//! The `grep` tool, ported from Pi `src/core/tools/grep.ts` (v1.12.0
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's `NOTICE`):
+//! `rg --json` from `PATH`, its matches formatted as `path:line: text` with
+//! `path-line- text` context lines, limited to `limit` matches and 50 KB, with
+//! lines cut to 500 characters. A directory search runs `rg` inside the
+//! directory, so `glob` is matched from it; a leading `./` in `glob` is dropped.
 //!
 //! Context lines and lines `rg` reports as bytes come from the file, split
 //! on `\r\n`, `\r`, and `\n` as Pi splits them.
@@ -38,7 +37,7 @@ use crate::tools::definition::{
 use crate::tools::head::HeadCollector;
 use crate::tools::js::{as_index, number_to_string, number_value, trim};
 use crate::tools::ls::MAX_SAFE_INTEGER;
-use crate::tools::path_utils::resolve_to_cwd;
+use crate::tools::path_utils::resolve_read_path;
 use crate::tools::process::{self, Ended, Flow, node_basename, node_relative};
 use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, TruncationOptions, format_size, truncate_line,
@@ -224,7 +223,7 @@ async fn execute(
         return Err("ripgrep (rg) is not available and could not be downloaded".into());
     };
     let path = optional_string_arg(&args, "path").filter(|path| !path.is_empty());
-    let search_path = resolve_to_cwd(path.as_deref().unwrap_or("."), &cwd)?;
+    let search_path = resolve_read_path(path.as_deref().unwrap_or("."), &cwd)?;
     let is_directory = match std::fs::metadata(&search_path) {
         Ok(metadata) => metadata.is_dir(),
         Err(_) => return Err(format!("Path not found: {}", search_path.display())),

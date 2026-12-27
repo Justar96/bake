@@ -149,18 +149,18 @@ async fn a_summary_of_the_branch_left_becomes_the_root_and_reaches_the_next_requ
     assert!(json["usage"].is_object(), "{json:?}");
     assert!(!session.is_compacting());
 
-    // The summary request: every abandoned entry (a1, u2, a2), then Pi's
-    // prompt, without "Additional focus".
+    // The summary request: every abandoned entry including the selected user
+    // message (u1, a1, u2, a2), then Pi's prompt, without "Additional focus"
+    // (Pi v1.8.0 #12576).
     let sent = prompts_of(&prompts);
     assert_eq!(sent.len(), 1);
     assert!(
         sent[0].starts_with(
-            "<conversation>\n[Assistant]: four\n\n[User]: What is 3+3?\n\n[Assistant]: six\n</conversation>\n\nCreate a structured summary of this conversation branch"
+            "<conversation>\n[User]: What is 2+2?\n\n[Assistant]: four\n\n[User]: What is 3+3?\n\n[Assistant]: six\n</conversation>\n\nCreate a structured summary of this conversation branch"
         ),
         "{}",
         sent[0]
     );
-    assert!(!sent[0].contains("What is 2+2?"), "{}", sent[0]);
     assert!(sent[0].ends_with("Preserve exact file paths, function names, and error messages."));
     assert!(!sent[0].contains("Additional focus"));
 
@@ -224,9 +224,12 @@ async fn a_nested_user_message_puts_the_summary_beside_it() {
     assert_eq!(children.len(), 2);
     assert!(children.contains(&"branch_summary".to_owned()));
     assert!(children.contains(&"message".to_owned()));
-    // u2 is the common ancestor: only a2 is summarized.
+    // u2 leaves the context and returns to the editor, so u2 and a2 are
+    // summarized (Pi v1.8.0 #12576).
     assert!(
-        prompts_of(&prompts)[0].starts_with("<conversation>\n[Assistant]: six\n</conversation>")
+        prompts_of(&prompts)[0].starts_with(
+            "<conversation>\n[User]: What is 3+3?\n\n[Assistant]: six\n</conversation>"
+        )
     );
     session.shutdown().await;
 }

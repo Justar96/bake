@@ -1,5 +1,5 @@
-//! The `edit` tool, ported from Pi `src/core/tools/edit.ts` (v1.1.0; see
-//! the crate's `NOTICE`).
+//! The `edit` tool, ported from Pi `src/core/tools/edit.ts` (v1.12.0
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's `NOTICE`).
 //!
 //! The file is validated as UTF-8 before any mutation, its BOM set
 //! aside and its line endings normalized to `\n`; every edit is matched
@@ -44,7 +44,7 @@ use crate::tools::edit_diff::{
 use crate::tools::file_mutation_queue::with_file_mutation_queue;
 use crate::tools::file_versions::{self, FileVersions};
 use crate::tools::node_error;
-use crate::tools::path_utils::resolve_to_cwd;
+use crate::tools::path_utils::resolve_read_candidate;
 
 /// The largest file the tool edits.
 pub const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -237,7 +237,9 @@ pub(crate) async fn execute_owned(
 ) -> Result<AgentToolResult, String> {
     let edits = edits_of(&args)?;
     let path = string_arg(&args, "path");
-    let absolute = resolve_to_cwd(&path, &cwd)?;
+    let candidate = resolve_read_candidate(&path, &cwd)?;
+    let absolute = candidate.absolute_path;
+    let shown = candidate.spelling;
     run_blocking(owner, move || {
         let check = || {
             if signal.as_ref().is_some_and(AbortSignal::aborted) {
@@ -249,7 +251,7 @@ pub(crate) async fn execute_owned(
         let outcome = with_file_mutation_queue(&absolute, || {
             Ok(edit_file(
                 &absolute,
-                &path,
+                &shown,
                 &edits,
                 &check,
                 guard.as_ref(),
@@ -259,7 +261,7 @@ pub(crate) async fn execute_owned(
         .map_err(|error| node_error::message(&error, "realpath", Some(&absolute)))?;
         let details = outcome?;
         Ok(text_result(
-            format!("Successfully replaced {} block(s) in {path}.", edits.len()),
+            format!("Successfully replaced {} block(s) in {shown}.", edits.len()),
             Some(details),
         ))
     })

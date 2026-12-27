@@ -1,10 +1,11 @@
 //! Context files and prompt inputs, from Pi's resource loader.
 //!
 //! Ported from Pi `packages/coding-agent/src/core/resource-loader.ts`
-//! (v1.1.0, with v1.2.0's comparison of a shadowed file by its directory's
-//! real path): `loadContextFileFromDir`, `findShadowedContextFile`,
-//! `loadProjectContextFiles`, and `resolvePromptInput`, with `findGitPaths`
-//! from `footer-data-provider.ts`.
+//! (v1.12.0 `145f6b3a1f9239e82e587ad60a17290227ae1b55`):
+//! `loadContextFileFromDir`, `findShadowedContextFile`,
+//! `loadProjectContextFiles` (with canonicalized/case-folded deduplication,
+//! Pi 1.10.0 #13004), and `resolvePromptInput`, with `findGitPaths` from
+//! `footer-data-provider.ts`.
 //!
 //! Skills are loaded by [`crate::skills`]. The rest of the resource loader
 //! (extensions, prompt templates, themes, packages, and the `SYSTEM.md` and
@@ -22,6 +23,7 @@
 //! Pi's read warning. Warnings are returned instead of printed, without
 //! the `Warning: ` prefix the caller adds.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -96,6 +98,21 @@ pub(crate) fn shadowed_context_file(dir: &Path) -> Option<PathBuf> {
 /// Pi's `canonicalizePath`: the real path, else the path as given.
 fn canonicalize(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Pi's `getResourcePathKey` (Pi 1.10.0 #13004): canonicalized real path,
+/// case-folded on Windows so symlink aliases and drive/directory casing
+/// variations deduplicate to one loaded context file.
+fn context_path_key(path: &Path) -> PathBuf {
+    let canonical = canonicalize(path);
+    #[cfg(windows)]
+    {
+        PathBuf::from(canonical.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        canonical
+    }
 }
 
 struct GitPaths {
@@ -178,11 +195,14 @@ pub fn load_project_context_files(
     let mut warnings = Vec::new();
     let cwd = PathBuf::from(resolve_path_string(cwd));
     let mut files = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    // Keyed by real path and platform casing (Pi 1.10.0 #13004): the global
+    // dir or an ancestor can name the same file through a symlink or, on
+    // Windows, in different casing, and it must be injected only once.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     if let Some(global_dir) = global_dir
         && let Some(global) = load_context_file_from_dir(&resolve_path(global_dir), &mut warnings)
     {
-        seen.push(global.path.clone());
+        seen.insert(context_path_key(Path::new(&global.path)));
         files.push(global);
     }
     let shadowed = find_shadowed_context_file(&cwd);
@@ -197,8 +217,7 @@ pub fn load_project_context_files(
                     .file_name()
                     .is_some_and(|name| canonicalize(current).join(name) == *shadowed)
             });
-            if !is_shadowed && !seen.contains(&file.path) {
-                seen.push(file.path.clone());
+            if !is_shadowed && seen.insert(context_path_key(Path::new(&file.path))) {
                 ancestors.insert(0, file);
             }
         }
@@ -517,6 +536,24 @@ mod tests {
             contents(&src, &temp.join("agent")),
             ["repo instructions", "src instructions"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_context_files_are_deduplicated_by_realpath() {
+        // Pi 1.10.0 #13004: global_dir and ancestor symlinks to the same
+        // AGENTS.md must only inject that file once.
+        let temp = TempDir::new("context-symlink-dedup");
+        let agent = temp.join("agent");
+        let project = temp.join("project");
+        let nested = project.join("sub");
+        std::fs::create_dir_all(&agent).expect("agent");
+        std::fs::create_dir_all(&nested).expect("nested");
+        let target = project.join("AGENTS.md");
+        write(&target, "shared instructions");
+        std::os::unix::fs::symlink(&target, agent.join("AGENTS.md")).expect("global link");
+        std::os::unix::fs::symlink(&target, nested.join("AGENTS.md")).expect("nested link");
+        assert_eq!(contents(&nested, &agent), ["shared instructions"]);
     }
 
     #[test]

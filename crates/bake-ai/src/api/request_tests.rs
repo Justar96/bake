@@ -297,11 +297,10 @@ fn completions_send_and_clamp_max_tokens() {
     }
 }
 
-// "still emits tools: [] for Anthropic/LiteLLM proxy when conversation has
-// tool history"
+// Pi v1.5.1, #11843: omit "tools": [] unless compat.requiresToolsWithToolHistory is true.
 #[test]
 fn completions_keep_an_empty_tools_list_with_tool_history() {
-    let model = gpt_4o_mini("openai-completions");
+    let mut model = gpt_4o_mini("openai-completions");
     let context = context(
         None,
         vec![
@@ -317,6 +316,16 @@ fn completions_keep_an_empty_tools_list_with_tool_history() {
         ],
         Some(Vec::new()),
     );
+    assert!(
+        completions_params(&model, &context, None)
+            .get("tools")
+            .is_none()
+    );
+
+    model.compat = Some(crate::types::ModelCompat {
+        requires_tools_with_tool_history: Some(true),
+        ..Default::default()
+    });
     assert_eq!(
         completions_params(&model, &context, None)["tools"],
         json!([])
@@ -594,7 +603,8 @@ fn responses_hash_foreign_tool_item_ids() {
 }
 
 // openai-responses-message-id.test.ts: "generates unique fallback message
-// IDs for multiple text blocks in one assistant turn"
+// IDs for multiple text blocks in one assistant turn" (and foreign thinking
+// blocks are dropped, Pi v1.3.0 #10995).
 #[test]
 fn responses_number_fallback_message_ids() {
     let model = codex_model();
@@ -605,7 +615,8 @@ fn responses_number_fallback_message_ids() {
             assistant(
                 json!([
                     { "type": "thinking", "thinking": "private reasoning" },
-                    { "type": "text", "text": "visible answer" }
+                    { "type": "text", "text": "first part" },
+                    { "type": "text", "text": "second part" }
                 ]),
                 "anthropic-messages",
                 "anthropic",
@@ -812,20 +823,45 @@ fn prefer() -> Option<Value> {
 }
 
 // anthropic-strict-tool-schema.test.ts: "only sends the full input schema
-// for strict JSON-schema tools"
+// for strict JSON-schema tools", preserving root additionalProperties and
+// $schema on non-strict schemas (Pi v1.6.0 #12067, v1.6.1 #12212).
 #[test]
 fn anthropic_sends_the_full_schema_only_for_strict_tools() {
     let legacy = first_tool(tool(
         "lookup",
-        json!({ "type": "object", "title": "LookupInput", "additionalProperties": false,
-                "properties": { "value": { "type": "string" } }, "required": ["value"] }),
+        json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "title": "LookupInput",
+            "additionalProperties": false,
+            "properties": { "value": { "type": "string" } },
+            "required": ["value"]
+        }),
         None,
     ));
     assert!(legacy.get("strict").is_none());
     assert_eq!(
         legacy["input_schema"],
-        json!({ "type": "object", "properties": { "value": { "type": "string" } }, "required": ["value"] })
+        json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "value": { "type": "string" } },
+            "required": ["value"]
+        })
     );
+
+    // Non-JSON-Schema keyword `nullable` causes strict: "prefer" to fall back to non-strict.
+    let nullable = first_tool(tool(
+        "lookup",
+        json!({
+            "type": "object",
+            "properties": { "value": { "type": "string", "nullable": true } },
+            "required": ["value"]
+        }),
+        prefer(),
+    ));
+    assert!(nullable.get("strict").is_none());
 
     let strict = first_tool(tool(
         "lookup",
@@ -1266,4 +1302,105 @@ async fn anthropic_saturates_huge_token_counts() {
         message.error_message
     );
     assert_eq!(message.usage.total_tokens, u64::MAX);
+}
+
+#[test]
+fn completions_honor_non_null_assistant_content_and_prompt_cache_key_mode() {
+    let mut model = gpt_4o_mini("openai-completions");
+    model.base_url = "https://proxy.example.com/v1".into();
+    let ctx = context(
+        None,
+        vec![
+            user("run"),
+            assistant(
+                json!([{ "type": "toolCall", "id": "t1", "name": "noop", "arguments": {} }]),
+                "openai-completions",
+                "openai",
+                "gpt-4o-mini",
+                "toolUse",
+            ),
+            tool_result("t1", "noop", json!([{ "type": "text", "text": "ok" }])),
+        ],
+        None,
+    );
+    let mut opts = openai_completions::OpenAICompletionsOptions::default();
+    opts.base.session_id = Some("sess-1".into());
+
+    // Default: null assistant content on tool-only turn, no prompt_cache_key on non-OpenAI host.
+    let compat = openai_completions::get_compat(&model);
+    let default_params =
+        openai_completions::build_params(&model, &ctx, &opts, &compat, CacheRetention::Short)
+            .unwrap();
+    assert_eq!(default_params["messages"][1]["content"], Value::Null);
+    assert!(default_params.get("prompt_cache_key").is_none());
+
+    // Enabled: empty string assistant content and prompt_cache_key sent on custom host.
+    model.compat = Some(crate::types::ModelCompat {
+        requires_non_null_assistant_content: Some(true),
+        prompt_cache_key_mode: Some(crate::types::PromptCacheKeyMode::Enabled),
+        ..Default::default()
+    });
+    let compat = openai_completions::get_compat(&model);
+    let enabled_params =
+        openai_completions::build_params(&model, &ctx, &opts, &compat, CacheRetention::Short)
+            .unwrap();
+    assert_eq!(enabled_params["messages"][1]["content"], json!(""));
+    assert_eq!(enabled_params["prompt_cache_key"], json!("sess-1"));
+
+    // Disabled: suppresses prompt_cache_key even on api.openai.com.
+    model.base_url = "https://api.openai.com/v1".into();
+    model.compat = Some(crate::types::ModelCompat {
+        prompt_cache_key_mode: Some(crate::types::PromptCacheKeyMode::Disabled),
+        ..Default::default()
+    });
+    let compat = openai_completions::get_compat(&model);
+    let disabled_params =
+        openai_completions::build_params(&model, &ctx, &opts, &compat, CacheRetention::Short)
+            .unwrap();
+    assert!(disabled_params.get("prompt_cache_key").is_none());
+}
+
+#[test]
+fn responses_honor_prompt_cache_key_mode_and_replay_function_call_status_completed() {
+    let mut model = gpt_4o_mini("openai-responses");
+    let ctx = context(
+        None,
+        vec![
+            user("run"),
+            assistant(
+                json!([{ "type": "toolCall", "id": "call_1|fc_1", "name": "bash", "arguments": { "command": "ls" } }]),
+                "openai-responses",
+                "openai",
+                "gpt-4o-mini",
+                "toolUse",
+            ),
+            tool_result(
+                "call_1|fc_1",
+                "bash",
+                json!([{ "type": "text", "text": "ok" }]),
+            ),
+        ],
+        None,
+    );
+    let mut opts = openai_responses::OpenAIResponsesOptions::default();
+    opts.base.session_id = Some("sess-resp".into());
+
+    let compat = openai_responses::get_compat(&model);
+    let params = openai_responses::build_params(&model, &ctx, &opts, &compat).unwrap();
+    assert_eq!(params["prompt_cache_key"], json!("sess-resp"));
+    let fc = params["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("replayed function_call");
+    assert_eq!(fc["status"], json!("completed"));
+
+    model.compat = Some(crate::types::ModelCompat {
+        prompt_cache_key_mode: Some(crate::types::PromptCacheKeyMode::Disabled),
+        ..Default::default()
+    });
+    let compat = openai_responses::get_compat(&model);
+    let disabled = openai_responses::build_params(&model, &ctx, &opts, &compat).unwrap();
+    assert!(disabled.get("prompt_cache_key").is_none());
 }

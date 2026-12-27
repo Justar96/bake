@@ -1,7 +1,9 @@
 //! The client against a scripted server over in-memory pipes.
 //!
 //! Tests named after a Pi case port it from Pi v1.3.0's
-//! `packages/mcp/test/client.test.ts` or `test/stdio.test.ts`; the others are
+//! `packages/mcp/test/client.test.ts` or `test/stdio.test.ts` (updated with
+//! Pi v1.12.0, `145f6b3a1f9239e82e587ad60a17290227ae1b55`, for string-echoed
+//! numeric request IDs); the others are
 //! Bake's, for the bounds, cancellation, and ownership this crate adds.
 //! Tests that prove something did not happen run on a paused clock and wait
 //! with [`settle`], which returns only once every other task is idle.
@@ -14,8 +16,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bake_mcp::{
-    ClientEvent, CloseReason, ConnectError, Diagnostic, JsonRpcError, McpClient, ProtocolVersion,
-    RequestError, ToolsCapability,
+    ClientEvent, CloseReason, ConnectError, Diagnostic, HEADER_MISMATCH_ERROR_CODE, JsonRpcError,
+    McpClient, MessageSender, ProtocolMode, ProtocolVersion, RequestError, SubscriptionFilter,
+    ToolsCapability,
 };
 use common::{Server, connect, connect_wire, init_result, options, wire, wire_sized};
 use serde_json::{Map, Value, json};
@@ -554,7 +557,10 @@ async fn accepts_servers_that_answer_with_an_older_protocol_version() {
 #[tokio::test]
 async fn reports_a_server_that_refuses_initialize() {
     // A server that speaks only MCP 2026-07-28 rejects `initialize` and
-    // should name its versions (versioning, "Backward Compatibility").
+    // should name its versions (versioning, "Backward Compatibility"). In
+    // Auto mode the client falls back to `server/discover`; when the server
+    // does not answer `server/discover`, `ConnectError::InitializeRejected`
+    // carries the initialize rejection.
     let common::Wire {
         receiver,
         sender,
@@ -569,10 +575,23 @@ async fn reports_a_server_that_refuses_initialize() {
                 json!({"code": -32601, "message": "Unsupported protocol version", "data": {"supported": ["2026-07-28"]}}),
             )
             .await;
+        let (discover_id, _) = server.request("server/discover").await;
+        server
+            .reply_error(
+                &discover_id,
+                json!({"code": -32601, "message": "Method not found: server/discover"}),
+            )
+            .await;
     });
     let error = connected.unwrap_err();
+    assert!(error.is_initialize_rejected(), "{error:?}");
     assert!(
-        matches!(&error, ConnectError::Initialize(RequestError::Server { method: "initialize", error }) if error.code == -32601)
+        matches!(
+            &error,
+            ConnectError::InitializeRejected { rejection, discover_timed_out: false, .. }
+            if matches!(rejection.as_ref(), ConnectError::Initialize(RequestError::Server { method: "initialize", error }) if error.code == -32601)
+        ),
+        "{error:?}"
     );
     assert!(
         error.to_string().contains("\"supported\":[\"2026-07-28\"]"),
@@ -850,8 +869,14 @@ async fn wrong_and_duplicate_ids_are_reported_and_not_matched() {
         let (id, _) = server.request("tools/call").await;
         assert_eq!(id, json!(2));
         server.reply(&json!(999), text_result("wrong")).await;
-        // The same digits as a string are a different id.
-        server.reply(&json!("2"), text_result("string")).await;
+        // Non-canonical string forms do not match numeric request id 2.
+        server
+            .reply(&json!("02"), text_result("leading-zero"))
+            .await;
+        server.reply(&json!(" 2"), text_result("padded")).await;
+        server
+            .reply(&json!("two"), text_result("non-numeric"))
+            .await;
         server.reply(&json!(2.5), text_result("fraction")).await;
         server.reply(&id, text_result("right")).await;
         server.reply(&id, text_result("duplicate")).await;
@@ -868,7 +893,65 @@ async fn wrong_and_duplicate_ids_are_reported_and_not_matched() {
         };
         ids.push(id);
     }
-    assert_eq!(ids, ["999", "\"2\"", "2.5", "2"]);
+    assert_eq!(ids, ["999", "\"02\"", "\" 2\"", "\"two\"", "2.5", "2"]);
+    common::bounded("shutdown", client.shutdown()).await;
+}
+
+#[tokio::test]
+async fn string_echoed_numeric_ids_match_pending_requests() {
+    let (client, mut events, mut server) = connect().await;
+    // Success response echoed with canonical decimal string id.
+    let (result, ()) = exchange!(client.call_tool("echo", None), async {
+        let (id, _) = server.request("tools/call").await;
+        assert_eq!(id, json!(2));
+        // Non-canonical forms are ignored before the canonical string reply arrives.
+        server
+            .reply(&json!("02"), text_result("leading-zero"))
+            .await;
+        server.reply(&json!(" 2"), text_result("padded")).await;
+        server
+            .reply(&json!("2"), text_result("matched-string"))
+            .await;
+    });
+    assert_eq!(
+        result.unwrap().content,
+        text_result("matched-string")["content"]
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+    // Error response echoed with canonical decimal string id.
+    let (err_result, ()) = exchange!(client.call_tool("fail", None), async {
+        let (id, _) = server.request("tools/call").await;
+        assert_eq!(id, json!(3));
+        server
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": "3",
+                "error": { "code": -32001, "message": "boom" }
+            }))
+            .await;
+    });
+    assert_eq!(
+        err_result.unwrap_err(),
+        RequestError::Server {
+            method: "tools/call",
+            error: JsonRpcError {
+                code: -32001,
+                message: "boom".into(),
+                data: None,
+            },
+        }
+    );
+    sync(&client, &mut server).await;
+    let mut ids = Vec::new();
+    while let Some(event) = events.try_recv() {
+        let ClientEvent::Diagnostic(Diagnostic::UnknownResponse { id }) = event else {
+            panic!("unexpected event {event:?}");
+        };
+        ids.push(id);
+    }
+    assert_eq!(ids, ["\"02\"", "\" 2\""]);
     common::bounded("shutdown", client.shutdown()).await;
 }
 
@@ -1414,4 +1497,547 @@ fn connect_outside_a_runtime_fails_without_panicking() {
             other.map(|result| result.map(drop))
         ),
     }
+}
+
+fn discover_result() -> Value {
+    json!({
+        "supportedVersions": ["2026-07-28"],
+        "capabilities": {"tools": {}},
+        "instructions": "Stateless tools.",
+        "resultType": "complete",
+        "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+                "name": "stateless-server",
+                "version": "3.0.0",
+            }
+        }
+    })
+}
+
+type SentLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<(String, String)>)>>>;
+
+/// Wraps a `MessageSender` to advertise `sends_headers() == true` and record
+/// per-request headers and protocol version transitions.
+struct HeaderRecordingSender<S> {
+    inner: S,
+    sent: SentLog,
+    versions: std::sync::Arc<std::sync::Mutex<Vec<ProtocolVersion>>>,
+}
+
+impl<S: MessageSender> MessageSender for HeaderRecordingSender<S> {
+    async fn send(&mut self, message: &[u8]) -> io::Result<()> {
+        self.send_with_headers(message, &[]).await
+    }
+
+    fn sends_headers(&self) -> bool {
+        true
+    }
+
+    fn set_protocol_version(&mut self, version: ProtocolVersion) {
+        self.versions.lock().unwrap().push(version);
+        self.inner.set_protocol_version(version);
+    }
+
+    async fn send_with_headers(
+        &mut self,
+        message: &[u8],
+        headers: &[(String, String)],
+    ) -> io::Result<()> {
+        let method = serde_json::from_slice::<Value>(message)
+            .ok()
+            .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        self.sent.lock().unwrap().push((method, headers.to_vec()));
+        self.inner.send_with_headers(message, headers).await
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        self.inner.close().await
+    }
+}
+
+#[tokio::test]
+async fn stateless_auto_falls_back_to_server_discover_on_initialize_rejection() {
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, options()), async {
+        let (id, _) = server.request("initialize").await;
+        server
+            .reply_error(
+                &id,
+                json!({
+                    "code": -32022,
+                    "message": "Unsupported protocol version: 2025-11-25",
+                    "data": {"supported": ["2026-07-28"]}
+                }),
+            )
+            .await;
+        let (id, params) = server.request("server/discover").await;
+        assert_eq!(
+            params["_meta"]["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        assert_eq!(
+            params["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+            "test-client"
+        );
+        server.reply(&id, discover_result()).await;
+    });
+    let (client, _events) = connected.unwrap();
+    assert!(client.is_stateless());
+    assert_eq!(client.server().protocol_version, ProtocolVersion::STATELESS);
+    assert_eq!(client.server().server_info.name, "stateless-server");
+    assert_eq!(client.server().server_info.version, "3.0.0");
+    assert_eq!(
+        client.server().instructions.as_deref(),
+        Some("Stateless tools.")
+    );
+
+    // Ping uses `server/discover` on stateless connections.
+    let (ping, ()) = exchange!(client.ping(), async {
+        let (id, params) = server.request("server/discover").await;
+        assert_eq!(
+            params["_meta"]["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        server.reply(&id, discover_result()).await;
+    });
+    ping.unwrap();
+    common::bounded("shutdown", client.shutdown()).await;
+}
+
+#[tokio::test]
+async fn stateless_pinned_mode_speaks_only_server_discover() {
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let mut opts = options();
+    opts.protocol = ProtocolMode::Stateless;
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, opts), async {
+        let (id, _) = server.request("server/discover").await;
+        server.reply(&id, discover_result()).await;
+    });
+    let (client, _events) = connected.unwrap();
+    assert!(client.is_stateless());
+    common::bounded("shutdown", client.shutdown()).await;
+}
+
+#[tokio::test]
+async fn stateless_initialize_answered_with_2026_07_28_falls_back_to_discover() {
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, options()), async {
+        let (id, _) = server.request("initialize").await;
+        server
+            .reply(
+                &id,
+                json!({
+                    "protocolVersion": "2026-07-28",
+                    "capabilities": {},
+                    "serverInfo": {"name": "stateless-server", "version": "3.0.0"}
+                }),
+            )
+            .await;
+        let (id, _) = server.request("server/discover").await;
+        server.reply(&id, discover_result()).await;
+    });
+    let (client, _events) = connected.unwrap();
+    assert!(client.is_stateless());
+    common::bounded("shutdown", client.shutdown()).await;
+}
+
+#[tokio::test]
+async fn stateless_reports_discover_error_and_server_close_after_rejection() {
+    // When rejection proved a stateless server and discover returns a JSON-RPC
+    // error, the error text carries the discover error.
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, options()), async {
+        let (id, _) = server.request("initialize").await;
+        server
+            .reply_error(&id, json!({"code": -32022, "message": "Unsupported"}))
+            .await;
+        let (id, _) = server.request("server/discover").await;
+        server
+            .reply_error(
+                &id,
+                json!({"code": -32021, "message": "Missing required client capability: elicitation"}),
+            )
+            .await;
+    });
+    let err = connected.unwrap_err();
+    assert!(err.is_initialize_rejected());
+    assert!(
+        err.to_string()
+            .contains("Missing required client capability: elicitation"),
+        "{err}"
+    );
+
+    // When the server closes after rejecting initialize, InitializeRejected
+    // carries the initialize rejection so a stdio owner can restart in
+    // ProtocolMode::Stateless.
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, options()), async {
+        let (id, _) = server.request("initialize").await;
+        server
+            .reply_error(
+                &id,
+                json!({"code": -32022, "message": "Unsupported protocol version: 2025-11-25"}),
+            )
+            .await;
+        drop(server);
+    });
+    let err = connected.unwrap_err();
+    assert!(err.is_initialize_rejected());
+    assert!(
+        err.to_string()
+            .contains("Unsupported protocol version: 2025-11-25"),
+        "{err}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stateless_connect_timeout_bounds_opening_request() {
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let mut opts = options();
+    opts.protocol = ProtocolMode::Stateless;
+    opts.request_timeout = Some(Duration::from_secs(60));
+    opts.connect_timeout = Some(Duration::from_millis(20));
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, opts), async {
+        let (_id, _) = server.request("server/discover").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    });
+    assert!(matches!(
+        connected.unwrap_err(),
+        ConnectError::Initialize(RequestError::Timeout {
+            method: "server/discover",
+            after,
+        }) if after == Duration::from_millis(20)
+    ));
+}
+
+#[tokio::test]
+async fn stateless_rejects_discover_without_supported_version() {
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let mut opts = options();
+    opts.protocol = ProtocolMode::Stateless;
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, opts), async {
+        let (id, _) = server.request("server/discover").await;
+        server
+            .reply(
+                &id,
+                json!({"supportedVersions": ["2027-01-01"], "capabilities": {}}),
+            )
+            .await;
+    });
+    assert!(matches!(
+        connected.unwrap_err(),
+        ConnectError::UnsupportedProtocolVersion { selected } if selected == "2027-01-01"
+    ));
+}
+
+#[tokio::test]
+async fn stateless_handles_input_required_rounds_and_rejects_unsupported_input() {
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let mut opts = options();
+    opts.protocol = ProtocolMode::Stateless;
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, opts), async {
+        let (id, _) = server.request("server/discover").await;
+        server.reply(&id, discover_result()).await;
+    });
+    let (client, _events) = connected.unwrap();
+
+    // Multi-round-trip `input_required` with `ping` succeeds.
+    let (result, ()) = exchange!(
+        client.call_tool("needs-ping", args(json!({"a": 1}))),
+        async {
+            let (id1, params1) = server.request("tools/call").await;
+            assert_eq!(params1["name"], "needs-ping");
+            assert!(params1.get("requestState").is_none());
+            server
+                .reply(
+                    &id1,
+                    json!({
+                        "resultType": "input_required",
+                        "inputRequests": {"check": {"method": "ping"}},
+                        "requestState": "state-1"
+                    }),
+                )
+                .await;
+            let (id2, params2) = server.request("tools/call").await;
+            assert_ne!(id1, id2);
+            assert_eq!(params2["requestState"], "state-1");
+            assert_eq!(params2["inputResponses"], json!({"check": {}}));
+            server
+                .reply(
+                    &id2,
+                    json!({"resultType": "complete", "content": [{"type": "text", "text": "ok"}]}),
+                )
+                .await;
+        }
+    );
+    assert_eq!(result.unwrap().content[0]["text"], "ok");
+
+    // Unsupported input method fails cleanly.
+    let (err, ()) = exchange!(client.call_tool("form", None), async {
+        let (id, _) = server.request("tools/call").await;
+        server
+            .reply(
+                &id,
+                json!({
+                    "resultType": "input_required",
+                    "inputRequests": {"form": {"method": "elicitation/create", "params": {}}}
+                }),
+            )
+            .await;
+    });
+    assert!(
+        err.unwrap_err().to_string().contains(
+            "MCP server asked for input this client does not provide: elicitation/create"
+        )
+    );
+
+    // Looping input_required stops at MAX_INPUT_ROUNDS (16).
+    let (err, ()) = exchange!(client.call_tool("loop", None), async {
+        for _ in 0..16 {
+            let (id, _) = server.request("tools/call").await;
+            server
+                .reply(
+                    &id,
+                    json!({"resultType": "input_required", "requestState": "again"}),
+                )
+                .await;
+        }
+    });
+    assert!(
+        err.unwrap_err()
+            .to_string()
+            .contains("still asks for input after 16 rounds")
+    );
+    common::bounded("shutdown", client.shutdown()).await;
+}
+
+#[tokio::test]
+async fn stateless_filters_invalid_tool_headers_and_retries_on_header_mismatch() {
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let versions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recording_sender = HeaderRecordingSender {
+        inner: sender,
+        sent: sent.clone(),
+        versions: versions.clone(),
+    };
+    let mut opts = options();
+    opts.protocol = ProtocolMode::Stateless;
+    let (connected, ()) = exchange!(
+        McpClient::connect(receiver, recording_sender, opts),
+        async {
+            let (id, _) = server.request("server/discover").await;
+            server.reply(&id, discover_result()).await;
+        }
+    );
+    let (client, mut events) = connected.unwrap();
+    assert_eq!(*versions.lock().unwrap(), vec![ProtocolVersion::STATELESS]);
+
+    let tools_reply = json!({
+        "tools": [
+            {
+                "name": "deploy",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}
+                }
+            },
+            {
+                "name": "broken",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"data": {"type": "object", "x-mcp-header": "Data"}}
+                }
+            }
+        ]
+    });
+
+    // Calling before list_tools hits -32020 -> re-lists tools (excluding broken) -> retries once with Mcp-Param-Region.
+    let (result, ()) = exchange!(
+        client.call_tool("deploy", args(json!({"region": "eu"}))),
+        async {
+            let (id1, _) = server.request("tools/call").await;
+            server
+                .reply_error(
+                    &id1,
+                    json!({"code": HEADER_MISMATCH_ERROR_CODE, "message": "Header mismatch: Mcp-Param-Region"}),
+                )
+                .await;
+            let (id2, _) = server.request("tools/list").await;
+            server.reply(&id2, tools_reply.clone()).await;
+            let (id3, _) = server.request("tools/call").await;
+            server.reply(&id3, text_result("ok")).await;
+        }
+    );
+    assert_eq!(result.unwrap().content[0]["text"], "ok");
+
+    // Check diagnostic for excluded invalid tool.
+    let event = common::bounded("excluded tool diagnostic", events.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        event,
+        ClientEvent::Diagnostic(Diagnostic::ExcludedTool { ref name, .. }) if name == "broken"
+    ));
+
+    let recorded = sent.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[1], ("tools/call".into(), vec![]));
+    assert_eq!(recorded[2], ("tools/list".into(), vec![]));
+    assert_eq!(
+        recorded[3],
+        (
+            "tools/call".into(),
+            vec![("Mcp-Param-Region".into(), "eu".into())]
+        )
+    );
+    common::bounded("shutdown", client.shutdown()).await;
+}
+
+#[tokio::test]
+async fn stateless_subscriptions_acknowledge_deliver_and_end_cleanly() {
+    let common::Wire {
+        receiver,
+        sender,
+        mut server,
+        ..
+    } = wire(64 * 1024, 1 << 20);
+    let mut opts = options();
+    opts.protocol = ProtocolMode::Stateless;
+    let (connected, ()) = exchange!(McpClient::connect(receiver, sender, opts), async {
+        let (id, _) = server.request("server/discover").await;
+        server.reply(&id, discover_result()).await;
+    });
+    let (client, _events) = connected.unwrap();
+    let mut changes = client.tool_list_changes();
+
+    let filter = SubscriptionFilter {
+        tools_list_changed: Some(true),
+        prompts_list_changed: Some(true),
+        ..Default::default()
+    };
+    let (sub, listen_id) = exchange!(client.listen(filter), async {
+        let (id, params) = server.request("subscriptions/listen").await;
+        assert_eq!(
+            params["notifications"],
+            json!({"toolsListChanged": true, "promptsListChanged": true})
+        );
+        server
+            .notify(
+                "notifications/subscriptions/acknowledged",
+                Some(json!({
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": id},
+                    "notifications": {"toolsListChanged": true, "bogus": 1}
+                })),
+            )
+            .await;
+        id
+    });
+    let sub = sub.unwrap();
+    assert_eq!(
+        sub.notifications(),
+        &SubscriptionFilter {
+            tools_list_changed: Some(true),
+            ..Default::default()
+        }
+    );
+
+    // Server sends list_changed, then ends the subscription with notifications/cancelled.
+    server
+        .notify(
+            "notifications/tools/list_changed",
+            Some(json!({"_meta": {"io.modelcontextprotocol/subscriptionId": listen_id}})),
+        )
+        .await;
+    assert_eq!(
+        common::bounded("tool change", changes.changed()).await,
+        Some(1)
+    );
+
+    server
+        .notify(
+            "notifications/cancelled",
+            Some(json!({"requestId": listen_id, "reason": "shutdown"})),
+        )
+        .await;
+    common::bounded("subscription closed", sub.closed())
+        .await
+        .unwrap();
+
+    // Second subscription closed by client sends notifications/cancelled over stdio.
+    let (sub2, listen_id2) = exchange!(
+        client.listen(SubscriptionFilter {
+            tools_list_changed: Some(true),
+            ..Default::default()
+        }),
+        async {
+            let (id, _) = server.request("subscriptions/listen").await;
+            server
+                .notify(
+                    "notifications/subscriptions/acknowledged",
+                    Some(json!({
+                        "_meta": {"io.modelcontextprotocol/subscriptionId": id},
+                        "notifications": {"toolsListChanged": true}
+                    })),
+                )
+                .await;
+            id
+        }
+    );
+    let sub2 = sub2.unwrap();
+    sub2.close();
+    common::bounded("client-closed subscription", sub2.closed())
+        .await
+        .unwrap();
+    let cancel_msg = server.recv().await;
+    assert_eq!(cancel_msg["method"], "notifications/cancelled");
+    assert_eq!(cancel_msg["params"]["requestId"], listen_id2);
+
+    common::bounded("shutdown", client.shutdown()).await;
 }

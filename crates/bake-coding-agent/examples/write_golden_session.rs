@@ -108,6 +108,7 @@ fn write(output: PathBuf) -> Result<(), SessionError> {
                 arguments,
                 thought_signature: None,
                 namespace: None,
+                arguments_error: None,
             }),
         ],
         StopReason::ToolUse,

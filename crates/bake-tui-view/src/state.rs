@@ -4724,7 +4724,7 @@ mod tests {
         assert_eq!(found(&mut state, "s", &["src/", "src/main.rs"]), []);
         assert_eq!(
             file_names(&state),
-            Some((vec!["@src/".into(), "@src/main.rs".into()], 0, false))
+            Some((vec!["src/".into(), "src/main.rs".into()], 0, false))
         );
         // A key that leaves the query alone asks again for nothing.
         assert_eq!(press(&mut state, Key::Down), []);
@@ -4760,9 +4760,9 @@ mod tests {
         press(&mut state, Key::Up);
         press(&mut state, Key::Up);
         assert_eq!(file_names(&state).unwrap().1, 1);
-        // Tab puts in the file and a space, which ends the token.
+        // Tab puts in the plain file path (without `@`) and a space, which ends the token.
         press(&mut state, Key::Tab);
-        assert_eq!(state.draft.text(), "see @setup.md ");
+        assert_eq!(state.draft.text(), "see setup.md ");
         assert!(state.file_menu().is_none());
         // A directory keeps the token open and asks for its contents.
         chord(&mut state, Key::Char('u'), Mods::CTRL);

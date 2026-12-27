@@ -1,4 +1,4 @@
-//! Pi's bash tool (v1.1.0; see the crate's `NOTICE`).
+//! Pi's bash tool (v1.12.0 `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's `NOTICE`).
 //!
 //! | Module | Source |
 //! |---|---|
@@ -474,6 +474,14 @@ fn path_text(snapshot: &OutputSnapshot) -> String {
         .map_or_else(|| "undefined".to_owned(), |path| path.display().to_string())
 }
 
+fn full_output_notice(snapshot: &OutputSnapshot) -> String {
+    if let Some(error) = &snapshot.full_output_error {
+        format!("Could not save the full output: {error}")
+    } else {
+        format!("Full output: {}", path_text(snapshot))
+    }
+}
+
 fn details(snapshot: &OutputSnapshot) -> Value {
     let mut details = Map::new();
     if snapshot.truncation.truncated {
@@ -487,6 +495,8 @@ fn details(snapshot: &OutputSnapshot) -> Value {
             "fullOutputPath".to_owned(),
             Value::String(path.display().to_string()),
         );
+    } else if let Some(error) = &snapshot.full_output_error {
+        details.insert("fullOutputError".to_owned(), Value::String(error.clone()));
     }
     Value::Object(details)
 }
@@ -551,23 +561,23 @@ fn format_output(
     if !truncation.truncated {
         return (text, None);
     }
-    let path = path_text(snapshot);
+    let full_output = full_output_notice(snapshot);
     let end_line = truncation.total_lines;
     let start_line = (truncation.total_lines + 1).saturating_sub(truncation.output_lines);
     if truncation.last_line_partial {
         text.push_str(&format!(
-            "\n\n[Showing last {} of line {end_line} (line is {}). Full output: {path}]",
+            "\n\n[Showing last {} of line {start_line} (line is {}). {full_output}]",
             format_size(truncation.output_bytes),
             format_size(last_line_bytes)
         ));
     } else if truncation.truncated_by == Some(TruncatedBy::Lines) {
         text.push_str(&format!(
-            "\n\n[Showing lines {start_line}-{end_line} of {}. Full output: {path}]",
+            "\n\n[Showing lines {start_line}-{end_line} of {}. {full_output}]",
             truncation.total_lines
         ));
     } else {
         text.push_str(&format!(
-            "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). Full output: {path}]",
+            "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). {full_output}]",
             truncation.total_lines,
             format_size(DEFAULT_MAX_BYTES)
         ));
@@ -703,8 +713,9 @@ impl Shared {
                     if !stream.accepting {
                         return;
                     }
-                    // A failed write poisons the accumulator; `finish`
-                    // reports it once the command settles.
+                    // Spill-file I/O errors are recorded inside the accumulator
+                    // without discarding the in-memory tail; only counter
+                    // overflow or post-finish calls fail `append`.
                     if stream.output.append(data).is_err() {
                         return;
                     }
@@ -901,7 +912,7 @@ fn finish_stream(
         .output
         .snapshot()
         .map_err(|error| error.to_string())?;
-    Ok((snapshot, stream.output.last_line_bytes()))
+    Ok((snapshot, stream.output.partial_line_bytes()))
 }
 
 /// `structured_content` without `exit_code` and `wall_time_seconds`.
@@ -916,13 +927,15 @@ fn structured_output(
     let mut structured = Map::new();
     structured.insert("output".to_owned(), Value::String(full_output.content));
     structured.insert("truncated".to_owned(), Value::Bool(full_output.truncated));
-    if full_output.truncated
-        && let Some(path) = &snapshot.full_output_path
-    {
-        structured.insert(
-            "full_output_path".to_owned(),
-            Value::String(path.display().to_string()),
-        );
+    if full_output.truncated {
+        if let Some(path) = &snapshot.full_output_path {
+            structured.insert(
+                "full_output_path".to_owned(),
+                Value::String(path.display().to_string()),
+            );
+        } else if let Some(error) = &snapshot.full_output_error {
+            structured.insert("full_output_error".to_owned(), Value::String(error.clone()));
+        }
     }
     Ok(structured)
 }

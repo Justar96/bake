@@ -2,8 +2,8 @@
 //! or literals.
 //!
 //! Ported from Pi `packages/coding-agent/src/core/resolve-config-value.ts`
-//! (v1.1.0). API keys and header values in `models.json` and `auth.json`
-//! use these forms:
+//! (v1.12.0, `145f6b3a1f9239e82e587ad60a17290227ae1b55`). API keys and header
+//! values in `models.json` and `auth.json` use these forms:
 //!
 //! - `!command` runs `command` in a shell and uses its trimmed output;
 //! - `$NAME` and `${NAME}` interpolate environment variables, and a value
@@ -268,13 +268,14 @@ impl CommandOutcome {
     }
 }
 
-fn command_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+fn command_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Pi's `resolveConfigValue`: commands are cached for the process's
-/// lifetime, failures included; environment values are read every time.
+/// Pi's `resolveConfigValue`: successful command outputs are cached for the
+/// process's lifetime; failed commands are not cached so transient failures
+/// can recover (Pi v1.6.1, #12164); environment values are read every time.
 pub fn resolve_config_value(config: &str, env: Option<&ScopedEnv>) -> Option<String> {
     match parse_reference(config) {
         Reference::Command(command) => {
@@ -283,16 +284,18 @@ pub fn resolve_config_value(config: &str, env: Option<&ScopedEnv>) -> Option<Str
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&command)
             {
-                return cached.clone();
+                return Some(cached.clone());
             }
             let result = match execute_command(&command[1..]) {
                 CommandOutcome::Ran(result) => result,
                 CommandOutcome::Cancelled => return None,
             };
-            command_cache()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(command, result.clone());
+            if let Some(value) = &result {
+                command_cache()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(command, value.clone());
+            }
             result
         }
         Reference::Template(parts) => resolve_template(&parts, env),
@@ -769,8 +772,9 @@ mod tests {
         assert!(!command_cancelled(), "the flag is scoped to the call");
     }
 
-    // Pi: "caches successful and failed commands until explicitly cleared"
-    // and "uncached resolution executes a command on every call".
+    // Caches successful commands until cleared, does not permanently cache
+    // failed commands (Pi v1.6.1, #12164), and uncached resolution executes a
+    // command on every call.
     #[cfg(unix)]
     #[test]
     fn caches_commands_until_cleared() {
@@ -806,7 +810,7 @@ mod tests {
         let failure = format!("!count=$(cat '{path}'); echo $((count + 1)) > '{path}'; exit 1");
         assert_eq!(resolve_config_value(&failure, None), None);
         assert_eq!(resolve_config_value(&failure, None), None);
-        assert_eq!(read(), "3");
+        assert_eq!(read(), "4");
         assert_eq!(
             resolve_config_value_uncached(&success, None).as_deref(),
             Some("value")
@@ -815,7 +819,23 @@ mod tests {
             resolve_config_value_uncached(&success, None).as_deref(),
             Some("value")
         );
-        assert_eq!(read(), "5");
+        assert_eq!(read(), "6");
+
+        // A command that initially fails recovers on a later call and caches
+        // once it succeeds.
+        let gate = dir.join("ready");
+        let flaky = format!("!test -f '{}' && echo recovered", gate.display());
+        assert_eq!(resolve_config_value(&flaky, None), None);
+        std::fs::write(&gate, "ok").unwrap_or_default();
+        assert_eq!(
+            resolve_config_value(&flaky, None).as_deref(),
+            Some("recovered")
+        );
+        let _ = std::fs::remove_file(&gate);
+        assert_eq!(
+            resolve_config_value(&flaky, None).as_deref(),
+            Some("recovered")
+        );
     }
 
     /// Whether `/proc` still lists `pid`, running or a zombie.

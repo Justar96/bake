@@ -237,7 +237,7 @@ fn classify(name: &str, end: End, failure: Option<HttpError>) -> Attempt {
         _ => match end {
             // Reported above; kept exhaustive.
             End::Cancelled => Attempt::Cancelled,
-            End::Failed(error) => Attempt::Failed(error),
+            End::Failed(error) | End::InitializeRejected(error) => Attempt::Failed(error),
             End::Disconnected(error) => Attempt::Disconnected(error),
         },
     }
@@ -254,3 +254,333 @@ pub(super) fn resolver(options: &super::McpOptions) -> egress::HostResolver {
 #[cfg(test)]
 #[path = "http_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stateless_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use bake_agent::{AgentToolUpdateCallback, ToolContext};
+    use bake_ai::UserContentBlock;
+    use serde_json::{Value, json};
+
+    use super::super::http_test_server::{
+        Request, Server, Step, event, event_stream_head, json_reply, reply, status, tool_result,
+    };
+    use super::super::{
+        McpHttpOptions, McpOptions, McpProtocolMode, McpServerState, McpServers, McpTimings,
+        McpToolFilter, parse_mcp_config,
+    };
+    use crate::owned_work::WorkGate;
+    use crate::permissions::{ApprovalPolicy, StandingPermissions};
+
+    const BOUND: Duration = Duration::from_secs(10);
+
+    struct Started {
+        servers: McpServers,
+        work: WorkGate,
+    }
+
+    impl Started {
+        async fn shutdown(&self) {
+            self.work.close().await;
+        }
+
+        fn state(&self) -> McpServerState {
+            self.servers.statuses().swap_remove(0).state
+        }
+
+        async fn call(&self, name: &str) -> Result<String, String> {
+            let tool = self
+                .servers
+                .tools()
+                .into_iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| {
+                    panic!("{name} is not published: {:?}", self.servers.tool_names())
+                });
+            let result = (tool.execute)(
+                "call".into(),
+                json!({}),
+                None,
+                AgentToolUpdateCallback::ignore(),
+                ToolContext::detached(),
+            )
+            .await?;
+            let text: String = result
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    UserContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if result.is_error { Err(text) } else { Ok(text) }
+        }
+
+        async fn wait_for(&self, what: &str, check: impl Fn(&McpServerState) -> bool) {
+            let mut changes = self.servers.subscribe();
+            let deadline = tokio::time::Instant::now() + BOUND;
+            loop {
+                changes.borrow_and_update();
+                let state = self.state();
+                if check(&state) {
+                    return;
+                }
+                if tokio::time::timeout_at(deadline, changes.changed())
+                    .await
+                    .is_err()
+                {
+                    panic!("waiting for {what}: the server stayed {state:?}");
+                }
+            }
+        }
+    }
+
+    fn start_remote(entry: Value) -> Started {
+        let config = parse_mcp_config(
+            &json!({ "mcpServers": { "remote": entry } }).to_string(),
+            std::path::Path::new("mcp.json"),
+        );
+        assert!(config.errors.is_empty(), "{:?}", config.errors);
+        let options = McpOptions {
+            servers: config.servers,
+            standing: Arc::new(StandingPermissions::new(
+                bake_sandbox::SandboxMode::ReadOnly,
+                ApprovalPolicy::Never,
+                "custom",
+                std::env::temp_dir(),
+                None,
+            )),
+            sandbox: Arc::new(bake_sandbox::provider::UnavailableProvider::new(Some(
+                "no backend in this test".into(),
+            ))),
+            timings: McpTimings {
+                startup_wait: BOUND,
+                ..McpTimings::default()
+            },
+            tool_filter: McpToolFilter::default(),
+            http: McpHttpOptions {
+                reconnect_initial_delay: Duration::from_millis(1),
+                reconnect_max_delay: Duration::from_millis(20),
+                ..McpHttpOptions::default()
+            },
+            resolver: None,
+        };
+        super::super::validate(&options).expect("valid options");
+        let work = WorkGate::default();
+        let (servers, refused) = super::super::start(
+            options,
+            std::env::temp_dir(),
+            vec!["read".to_owned()],
+            &work,
+        );
+        assert_eq!(refused, None);
+        Started { servers, work }
+    }
+
+    fn stateless_handler(
+        tools: Arc<Mutex<Vec<String>>>,
+        list_changed: bool,
+        push_change_on_listen: Arc<AtomicBool>,
+    ) -> super::super::http_test_server::Handler {
+        Arc::new(move |request: &Request| {
+            match request.method.as_str() {
+                "GET" => return status(405),
+                "DELETE" => return status(200),
+                _ => {}
+            }
+            let message = request.json();
+            let Some(id) = message.get("id").cloned() else {
+                return status(202);
+            };
+            match message.get("method").and_then(Value::as_str) {
+                Some("initialize") => {
+                    let body = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                            "data": {"supported": ["2026-07-28"]},
+                        }
+                    });
+                    reply(
+                        400,
+                        &[("content-type", "application/json")],
+                        body.to_string().as_bytes(),
+                    )
+                }
+                Some("server/discover") => json_reply(
+                    &[],
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {
+                                "tools": {"listChanged": list_changed},
+                            },
+                            "_meta": {
+                                "io.modelcontextprotocol/serverInfo": {
+                                    "name": "stateless-http",
+                                    "version": "1.0.0",
+                                }
+                            }
+                        }
+                    }),
+                ),
+                Some("tools/list") => {
+                    let names = tools.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    let list: Vec<Value> = names
+                        .into_iter()
+                        .map(|name| json!({"name": name, "inputSchema": {"type": "object"}}))
+                        .collect();
+                    json_reply(
+                        &[],
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": list}}),
+                    )
+                }
+                Some("tools/call") => json_reply(&[], &tool_result(&id, "pong")),
+                Some("subscriptions/listen") => {
+                    let meta = json!({"io.modelcontextprotocol/subscriptionId": id});
+                    let ack = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/subscriptions/acknowledged",
+                        "params": {
+                            "_meta": meta,
+                            "notifications": {"toolsListChanged": true},
+                        }
+                    });
+                    let mut steps = vec![event_stream_head(), event(&ack)];
+                    if push_change_on_listen.swap(false, Ordering::SeqCst) {
+                        tools
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push("beta".to_owned());
+                        let changed = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/tools/list_changed",
+                            "params": {"_meta": meta},
+                        });
+                        steps.push(Step::Sleep(Duration::from_millis(20)));
+                        steps.push(event(&changed));
+                    }
+                    // Keep the SSE stream open until shutdown aborts it.
+                    steps.push(Step::Sleep(Duration::from_secs(30)));
+                    steps
+                }
+                _ => json_reply(
+                    &[],
+                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "no such method"}}),
+                ),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn stateless_http_server_auto_fallback_reports_version_and_calls_tools() {
+        let tools = Arc::new(Mutex::new(vec!["ping".to_owned()]));
+        let server = Server::start(stateless_handler(
+            tools,
+            false,
+            Arc::new(AtomicBool::new(false)),
+        ))
+        .await;
+        let started = start_remote(json!({ "url": server.url, "timeout": 2.0 }));
+        started
+            .wait_for("stateless connection", |state| {
+                matches!(state, McpServerState::Connected { .. })
+            })
+            .await;
+
+        let report = started.servers.reports().swap_remove(0);
+        assert_eq!(report.configured_protocol, McpProtocolMode::Auto);
+        assert_eq!(report.protocol_version.as_deref(), Some("2026-07-28"));
+        assert_eq!(started.servers.tool_names(), ["mcp__remote__ping"]);
+        assert_eq!(started.call("mcp__remote__ping").await, Ok("pong".into()));
+        assert_eq!(server.rpc("initialize").len(), 1);
+        assert_eq!(server.rpc("server/discover").len(), 1);
+
+        started.shutdown().await;
+        assert_eq!(started.state(), McpServerState::Closed);
+        assert_eq!(started.servers.reports()[0].protocol_version, None);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stateless_http_server_explicit_protocol_skips_initialize() {
+        let tools = Arc::new(Mutex::new(vec!["ping".to_owned()]));
+        let server = Server::start(stateless_handler(
+            tools,
+            false,
+            Arc::new(AtomicBool::new(false)),
+        ))
+        .await;
+        let started = start_remote(json!({
+            "url": server.url,
+            "timeout": 2.0,
+            "protocol": "2026-07-28",
+        }));
+        started
+            .wait_for("explicit stateless connection", |state| {
+                matches!(state, McpServerState::Connected { .. })
+            })
+            .await;
+
+        let report = started.servers.reports().swap_remove(0);
+        assert_eq!(
+            report.configured_protocol,
+            McpProtocolMode::Stateless2026_07_28
+        );
+        assert_eq!(report.protocol_version.as_deref(), Some("2026-07-28"));
+        assert_eq!(started.call("mcp__remote__ping").await, Ok("pong".into()));
+        assert!(server.rpc("initialize").is_empty());
+        assert_eq!(server.rpc("server/discover").len(), 1);
+
+        started.shutdown().await;
+        assert_eq!(started.state(), McpServerState::Closed);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stateless_http_subscription_refreshes_tools_on_list_changed() {
+        let tools = Arc::new(Mutex::new(vec!["alpha".to_owned()]));
+        let server = Server::start(stateless_handler(
+            tools,
+            true,
+            Arc::new(AtomicBool::new(true)),
+        ))
+        .await;
+        let started = start_remote(json!({
+            "url": server.url,
+            "timeout": 2.0,
+            "protocol": "2026-07-28",
+        }));
+        started
+            .wait_for("generation 2 after tools/list_changed", |state| {
+                matches!(state, McpServerState::Connected { generation: 2, .. })
+            })
+            .await;
+
+        assert_eq!(
+            started.servers.tool_names(),
+            ["mcp__remote__alpha", "mcp__remote__beta"]
+        );
+        assert_eq!(
+            started.servers.reports()[0].protocol_version.as_deref(),
+            Some("2026-07-28")
+        );
+        let listens = server.rpc("subscriptions/listen");
+        assert_eq!(listens.len(), 1);
+        assert_eq!(
+            listens[0].json()["params"]["notifications"]["toolsListChanged"],
+            json!(true)
+        );
+
+        started.shutdown().await;
+        assert_eq!(started.state(), McpServerState::Closed);
+        server.stop().await;
+    }
+}
