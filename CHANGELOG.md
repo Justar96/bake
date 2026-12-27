@@ -4,6 +4,8 @@ Notable changes to Bake. `bake` compiles this file in, and `/changelog` shows it
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-27
+
 - **Copied text is clean.** On Windows and WSL, copied text no longer starts with an invisible character (U+FEFF), which `clip.exe` left there: Bake now sets the clipboard through PowerShell, so every script and emoji arrives as it was. Copying from a tool card gives the command, output, or code alone, without the box, state marks, line numbers, or padding, with its tabs kept and wrapped lines joined; an edit copies its new lines, or its old ones when only those are selected. Bullets, quote bars, and table lines in answers copy as `-`, `>`, and `|`, and code fences and the rule between turns are left out (`bake docs cli`).
 - **Tool cards line up.** Every tool call's box is as wide as the transcript, so right edges form one line instead of following each call's text, and a call's status, such as `exit 0` or `+1 -1`, sits at the right end of its top edge.
 - **What a turn is doing sits on the composer.** The composer's top edge shows the work, its phase, and its time, then how the turn ended until the next prompt. It stays visible while you scroll back, and the transcript gets its two rows back.
