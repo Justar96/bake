@@ -5,9 +5,9 @@
 //! [`crate::tasks`]), the tray, where their list, one agent, or one shell
 //! opens while it holds the keyboard, and the status line, last, in the
 //! heights [`crate::layout::plan`] grants them. The body always draws the
-//! transcript, with the activity under its newest line.
-
-use std::borrow::Cow;
+//! transcript. The activity, what runs or how the last turn ended, is on the
+//! box's top edge, so it takes no row of its own and stays in sight while the
+//! transcript is scrolled.
 
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::{Position, Rect};
@@ -24,16 +24,16 @@ use crate::completion;
 use crate::composer::{self, Edge};
 use crate::copy;
 use crate::dialog::{
-    Dialog, DialogKind, FieldDialog, InfoLine, ListLine, QuestionDialog, SearchOrder,
+    Dialog, DialogKeys, DialogKind, InfoLine, ListLine, QuestionDialog, SearchOrder,
 };
 use crate::editor::{self, display};
-use crate::frame::FrameStyle;
+use crate::frame::{FrameStyle, Glyphs};
 use crate::jobs;
 use crate::layout::{self, Needs};
 use crate::mention::PathKind;
 use crate::mode::{self, HINT_MIN_COLUMNS};
 use crate::palette::Token;
-use crate::runtime::Target;
+use crate::runtime::{Approval, Target};
 use crate::selection::line_columns;
 use crate::state::{
     ActivityKind, ApprovalChoice, Area, DraftSpot, FileMenu, Focus, Notice, Outcome, ScrollTrack,
@@ -82,6 +82,12 @@ fn needs(app: &State, width: u16, height: u16) -> Needs {
         // The row shows the tasks while the runtime reports any, and stays
         // over the tray while it is open.
         standing: app.tasks_row() || app.focus.in_tray(),
+        // The open tray lists the running tasks itself.
+        running: if app.focus.in_tray() {
+            0
+        } else {
+            tasks::wanted_rows(app.running_tasks().len(), usize::from(width)) as u16
+        },
         notice: u16::from(app.notice.is_some() || app.quitting()),
         pending: panel_rows(app.pending.len()),
         panel: panel_rows(app.attachments.len()),
@@ -161,8 +167,7 @@ fn tray(app: &State, width: usize, rows: usize) -> Tray {
             let listed = tasks::list(
                 &app.tasks(),
                 app.selected.as_ref(),
-                app.jobs_at,
-                app.now,
+                app.task_clock(),
                 width,
                 look,
                 app.live,
@@ -222,13 +227,210 @@ fn tray(app: &State, width: usize, rows: usize) -> Tray {
     }
 }
 
-/// Widest a sheet grows: past this, rows
-/// are harder to scan than to scroll.
-pub const SHEET_WIDTH: u16 = 80;
+/// Widest a sheet or the approval panel grows: wide enough for most
+/// commands and paths on one row, and past it rows are harder to scan than
+/// to scroll.
+pub const SHEET_WIDTH: u16 = 100;
 
-/// The fewest columns a framed sheet takes; a narrower one is drawn
-/// without its frame.
+/// The fewest columns a framed sheet or approval panel takes; a narrower
+/// one is drawn without its frame.
 const SHEET_FRAME_COLUMNS: u16 = 12;
+
+/// Cells of a frame's edge its text leaves: on each side the corner, one
+/// rule cell, and a space.
+const EDGE_CELLS: usize = 6;
+
+/// Cells between a title and the count in one edge, at least: a space, one
+/// rule cell, and a space.
+const EDGE_COUNT_GAP: usize = 3;
+
+/// The cells the top edge of a frame `width` columns wide has for a title,
+/// beside a count of up to `count` cells, zero without one.
+fn edge_title_room(width: u16, count: usize) -> usize {
+    let count = if count > 0 { count + EDGE_COUNT_GAP } else { 0 };
+    usize::from(width).saturating_sub(EDGE_CELLS + count)
+}
+
+/// One horizontal edge of a frame: `text` after its left corner, `count`
+/// dim before its right one, the rule dim between them. Both already fit,
+/// and `text` is styled by its spans.
+fn sheet_edge(
+    buf: &mut Buffer,
+    area: Rect,
+    (left, rule, right): (&'static str, &'static str, &'static str),
+    text: Option<Line<'static>>,
+    count: Option<&str>,
+) {
+    let mut spans = vec![Span::styled(format!("{left}{rule}"), dim())];
+    if let Some(text) = text.filter(|text| text.width() > 0) {
+        spans.push(Span::raw(" "));
+        spans.extend(text.spans);
+        spans.push(Span::raw(" "));
+    }
+    let count = count.map_or_else(String::new, |count| format!(" {count} "));
+    let used: usize = spans.iter().map(Span::width).sum();
+    let fill = usize::from(area.width).saturating_sub(used + count.width() + 2);
+    spans.push(Span::styled(
+        format!("{}{count}{rule}", rule.repeat(fill)),
+        dim(),
+    ));
+    line(
+        buf,
+        Rect::new(area.x, area.y, area.width - 1, 1),
+        Line::from(spans),
+    );
+    line(
+        buf,
+        Rect::new(area.right() - 1, area.y, 1, 1),
+        Line::styled(right, dim()),
+    );
+}
+
+/// The frame every sheet and the approval panel share, dim: `title` in its
+/// top edge, unless it is a row of the contents, with the first of `counts`
+/// that fits beside it at the right, and `keys` in its bottom edge.
+fn sheet_frame(
+    buf: &mut Buffer,
+    area: Rect,
+    glyphs: &Glyphs,
+    title: Option<Line<'static>>,
+    counts: &[String],
+    keys: Line<'static>,
+) {
+    let taken = match title.as_ref().map_or(0, Line::width) {
+        0 => 0,
+        cells => cells + EDGE_COUNT_GAP,
+    };
+    let count = counts
+        .iter()
+        .find(|count| taken + count.width() + EDGE_CELLS <= usize::from(area.width));
+    sheet_edge(
+        buf,
+        Rect::new(area.x, area.y, area.width, 1),
+        (glyphs.top_left, glyphs.horizontal, glyphs.top_right),
+        title,
+        count.map(String::as_str),
+    );
+    for y in area.y + 1..area.bottom() - 1 {
+        for x in [area.x, area.right() - 1] {
+            line(
+                buf,
+                Rect::new(x, y, 1, 1),
+                Line::styled(glyphs.vertical, dim()),
+            );
+        }
+    }
+    sheet_edge(
+        buf,
+        Rect::new(area.x, area.bottom() - 1, area.width, 1),
+        (glyphs.bottom_left, glyphs.horizontal, glyphs.bottom_right),
+        Some(keys),
+        None,
+    );
+}
+
+/// The contents' place inside [`sheet_frame`]'s frame.
+fn sheet_inner(area: Rect) -> Rect {
+    Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2)
+}
+
+/// The title row of a sheet drawn without its frame, `w` cells wide: the
+/// first of `counts` that fits beside the title goes dim at its right.
+fn sheet_title_row(mut title: Line<'static>, counts: &[String], w: usize) -> Line<'static> {
+    let used = title.width();
+    if let Some(count) = counts
+        .iter()
+        .find(|count| used + SHEET_GAP + count.width() <= w)
+    {
+        title
+            .spans
+            .push(Span::raw(" ".repeat(w - used - count.width())));
+        title.spans.push(Span::styled(count.clone(), dim()));
+    }
+    title
+}
+
+/// The words a sheet draws around its data, in ASCII for the classic frame.
+fn sheet_words(text: &str, classic: bool) -> String {
+    if !classic {
+        return text.to_owned();
+    }
+    text.replace("↑↓", "Up/Down")
+        .replace('↑', "^")
+        .replace('↓', "v")
+        .replace('…', "...")
+        .replace(copy::STATUS_SEP, ", ")
+}
+
+/// The keys of a sheet or the approval panel, `width` cells at most and
+/// dim: the longest of [`DialogKeys::forms`] that fits. While keys wait on
+/// something, the first of `states` that fits says what before them.
+fn sheet_keys(states: &[&str], keys: &DialogKeys, classic: bool, width: usize) -> Line<'static> {
+    let forms = keys.forms();
+    let text = states
+        .iter()
+        .flat_map(|state| {
+            forms
+                .iter()
+                .map(move |form| format!("{state}{}{form}", copy::STATUS_SEP))
+        })
+        .chain(forms.iter().cloned())
+        .map(|text| sheet_words(&text, classic))
+        .find(|text| text.width() <= width)
+        .unwrap_or_else(|| fit(keys.cancel.0, width));
+    Line::from(Span::styled(text, dim()))
+}
+
+/// A sheet's or the approval panel's accent: the selection and the mark
+/// before typed text.
+fn sheet_accent(tones: Tones) -> Style {
+    let style = Style::new().add_modifier(Modifier::BOLD);
+    match tones {
+        Tones::None => style,
+        Tones::TrueColor | Tones::Ansi => style.patch(accent()),
+    }
+}
+
+/// Why an answer was not taken or a query cannot match, in every sheet.
+fn sheet_error(tones: Tones) -> Style {
+    Token::Danger.style(tones)
+}
+
+/// The mark before a selectable row, blank unless it is the selected one.
+fn sheet_pointer(selected: bool, classic: bool, tones: Tones) -> Span<'static> {
+    let mark = match (selected, classic) {
+        (false, _) => "  ",
+        (true, false) => "▸ ",
+        (true, true) => "> ",
+    };
+    Span::styled(mark, sheet_accent(tones))
+}
+
+/// A selectable row's label: the accent and bold while it is selected.
+fn sheet_label(selected: bool, tones: Tones) -> Style {
+    if selected {
+        sheet_accent(tones)
+    } else {
+        Style::new()
+    }
+}
+
+/// A row of typed text, its end in view, with the caret after it while it
+/// takes keys.
+fn sheet_input(text: &str, caret: bool, tones: Tones, w: usize) -> Vec<Span<'static>> {
+    let room = w.saturating_sub(2 + usize::from(caret)).max(1);
+    let mut spans = vec![
+        Span::styled("> ", sheet_accent(tones)),
+        Span::raw(fit_start(text, room)),
+    ];
+    if caret {
+        spans.push(Span::styled(
+            " ",
+            Style::new().add_modifier(Modifier::REVERSED),
+        ));
+    }
+    spans
+}
 
 /// Columns between a sheet's columns.
 const SHEET_GAP: usize = 2;
@@ -266,15 +468,14 @@ fn sheet_text(text: &str, width: u16) -> Vec<String> {
     rows
 }
 
-/// The rows a dialog draws around its body at `width` columns, frame
-/// excluded: a list's title, note, filter, selected row's detail, and
-/// keys; a field's title, prompt, field, error, and keys; an information
-/// sheet's title and keys.
+/// The rows a dialog draws around its body at `width` columns, its frame,
+/// title, and keys excluded: a list's note, search state, filter, and
+/// selected row's description; a field's prompt, field, error, and hint; a
+/// question's text and the blank row under it.
 fn sheet_chrome(dialog: &Dialog, width: u16) -> usize {
     match &dialog.request.kind {
         DialogKind::List(list) => {
-            2 + list
-                .note
+            list.note
                 .as_deref()
                 .map_or(0, |note| sheet_text(note, width).len())
                 + usize::from(list.search.is_some())
@@ -282,7 +483,7 @@ fn sheet_chrome(dialog: &Dialog, width: u16) -> usize {
                 + usize::from(list.items.iter().any(|item| item.about.is_some()))
         }
         DialogKind::Field(field) => {
-            3 + sheet_text(&field.prompt, width).len()
+            1 + sheet_text(&field.prompt, width).len()
                 + field
                     .error
                     .as_deref()
@@ -292,12 +493,60 @@ fn sheet_chrome(dialog: &Dialog, width: u16) -> usize {
                     .as_deref()
                     .map_or(0, |hint| sheet_text(hint, width).len())
         }
-        DialogKind::Info(_) => 2,
+        DialogKind::Info(_) => 0,
         DialogKind::Question(q) => {
             let inner = usize::from(width.min(SHEET_WIDTH)).saturating_sub(4).max(1);
-            3 + question_text_lines(&q.question, inner).len()
+            1 + question_text_lines(&q.question, inner).len()
         }
     }
+}
+
+/// A dialog's title, bold, cut to `w` cells.
+fn dialog_title(dialog: &Dialog, w: usize) -> Line<'static> {
+    let title = match &dialog.request.kind {
+        DialogKind::List(list) => &list.title,
+        DialogKind::Field(field) => &field.title,
+        DialogKind::Info(info) => &info.title,
+        DialogKind::Question(q) => return question_title(q, w),
+    };
+    let title = editor::sanitize(title).replace(['\n', '\t'], " ");
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    Line::from(Span::styled(fit(&title, w), bold))
+}
+
+/// The most cells the short form of a dialog's count takes at `width`
+/// columns, whatever is selected, typed, or scrolled: a list's position,
+/// an information sheet's rows, a field's step, or a question's place.
+fn dialog_count_cells(dialog: &Dialog, width: u16) -> usize {
+    let digits = |count: usize| count.to_string().len();
+    let pair = |place: Option<(usize, usize)>| {
+        place.map_or(0, |(index, count)| digits(index) + 1 + digits(count))
+    };
+    match &dialog.request.kind {
+        DialogKind::List(list) => pair(Some((list.items.len(), list.items.len()))),
+        DialogKind::Field(field) => pair(field.step),
+        DialogKind::Info(info) => {
+            let inner = usize::from(width.min(SHEET_WIDTH)).saturating_sub(4);
+            3 * digits(info_rows(info, inner).len()) + 2
+        }
+        DialogKind::Question(q) => pair(q.progress.filter(|&(_, count)| count > 1)),
+    }
+}
+
+/// Whether a framed dialog's title goes in its top edge: whole, beside the
+/// widest its count gets, so neither a key nor a scroll moves it. A longer
+/// title takes the first row inside the frame instead.
+fn title_in_edge(dialog: &Dialog, width: u16) -> bool {
+    let width = width.min(SHEET_WIDTH);
+    dialog_title(dialog, usize::MAX).width()
+        <= edge_title_room(width, dialog_count_cells(dialog, width))
+}
+
+/// The rows a dialog's title, keys, and frame take: framed, its two edges
+/// and a title row when the title does not fit in the top one; otherwise a
+/// title row and a keys row.
+fn sheet_outside(dialog: &Dialog, width: u16, framed: bool) -> usize {
+    2 + usize::from(framed && !title_in_edge(dialog, width))
 }
 
 /// The body lines a dialog has: a list's unfiltered lines, so typing a
@@ -322,15 +571,15 @@ fn sheet_body(dialog: &Dialog, width: u16, frame: FrameStyle, tones: Tones) -> u
 }
 
 /// The rows the open dialog wants at `width` columns and `height` rows
-/// while no approval waits, its frame included: its chrome and as many
-/// body lines as fit [`sheet_body_cap`].
+/// while no approval waits: its frame, title, and keys, its chrome, and as
+/// many body lines as fit [`sheet_body_cap`].
 fn dialog_rows(app: &State, width: u16, height: u16) -> u16 {
     let Some(dialog) = app.dialog.as_ref().filter(|_| app.approval().is_none()) else {
         return 0;
     };
-    let rows = sheet_chrome(dialog, width)
-        + sheet_body(dialog, width, app.frame, app.tones).min(sheet_body_cap(height))
-        + 2;
+    let rows = sheet_outside(dialog, width, width >= SHEET_FRAME_COLUMNS)
+        + sheet_chrome(dialog, width)
+        + sheet_body(dialog, width, app.frame, app.tones).min(sheet_body_cap(height));
     let rows = if matches!(dialog.request.kind, DialogKind::Question(_)) && height >= 8 {
         rows.min(usize::from(height).saturating_sub(5).max(8))
     } else {
@@ -449,32 +698,6 @@ fn sheet_window(
     (top, count, edges)
 }
 
-/// A dialog's key row: the first of `candidates` that fits `width`, or
-/// only Enter and Esc ([`copy::DIALOG_KEYS_TINY`]), with the selection's
-/// position at the right edge; where even that does not fit, the position
-/// goes before Esc does, so a narrow sheet still says how to cancel.
-fn sheet_footer_from(candidates: &[&str], position: Option<String>, width: usize) -> Line<'static> {
-    if let Some(position) = position {
-        for &keys in candidates {
-            if keys.width() + SHEET_GAP + position.width() <= width {
-                let fill = width - keys.width() - position.width();
-                return Line::styled(format!("{keys}{}{position}", " ".repeat(fill)), dim());
-            }
-        }
-    }
-    let keys = candidates
-        .iter()
-        .copied()
-        .find(|keys| keys.width() <= width)
-        .unwrap_or(copy::DIALOG_KEYS_TINY);
-    Line::styled(fit(keys, width), dim())
-}
-
-/// A dialog's key row with full and short forms.
-fn sheet_footer(keys: &str, short: &str, position: Option<String>, width: usize) -> Line<'static> {
-    sheet_footer_from(&[keys, short, copy::DIALOG_KEYS_TINY], position, width)
-}
-
 /// Single-line untrusted text with escape sequences, control characters,
 /// and line breaks removed.
 fn clean_question_inline(text: &str) -> String {
@@ -518,12 +741,11 @@ fn clip_line(line: Line<'static>, w: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// A question dialog's title row: header chip (bold notice) and optional
-/// asking agent (dim) on the left, and `Question N of M` (dim) right-aligned
-/// when several questions are asked.
-fn question_title(q: &QuestionDialog, title_style: Style, w: usize) -> Line<'static> {
-    let chip_empty = q.header.trim().is_empty();
-    let chip = if chip_empty {
+/// A question dialog's title: its header chip, bold, or `Question` without
+/// one, and the asking agent, dim, cut to `w` cells.
+fn question_title(q: &QuestionDialog, w: usize) -> Line<'static> {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let chip = if q.header.trim().is_empty() {
         copy::DIALOG_QUESTION_TITLE.to_owned()
     } else {
         clean_question_inline(&q.header)
@@ -532,61 +754,42 @@ fn question_title(q: &QuestionDialog, title_style: Style, w: usize) -> Line<'sta
         .from
         .as_deref()
         .map(clean_question_inline)
-        .filter(|s| !s.is_empty())
-        .map(|f| {
+        .filter(|from| !from.is_empty())
+        .map(|from| {
             format!(
                 "{}{}",
                 copy::STATUS_SEP,
-                copy::DIALOG_QUESTION_FROM.replace("{from}", &f)
+                copy::DIALOG_QUESTION_FROM.replace("{from}", &from)
             )
         });
-    let left_spans = |max_w: usize| -> Vec<Span<'static>> {
-        match &from {
-            Some(from_text) if chip.width() + from_text.width() <= max_w => vec![
-                Span::styled(chip.clone(), title_style),
-                Span::styled(from_text.clone(), dim()),
-            ],
-            Some(from_text) if chip.width() + 4 <= max_w => vec![
-                Span::styled(chip.clone(), title_style),
-                Span::styled(fit(from_text, max_w - chip.width()), dim()),
-            ],
-            _ => vec![Span::styled(fit(&chip, max_w), title_style)],
+    match from {
+        Some(from) if chip.width() + from.width().min(4) <= w => {
+            let room = w - chip.width();
+            Line::from(vec![
+                Span::styled(chip, bold),
+                Span::styled(fit(&from, room), dim()),
+            ])
         }
-    };
-    let progress = q.progress.filter(|&(_, count)| count > 1).map(|(i, n)| {
-        let full = if chip_empty {
-            copy::DIALOG_QUESTION_PROGRESS_SHORT
-        } else {
-            copy::DIALOG_QUESTION_PROGRESS
-        }
-        .replace("{index}", &i.to_string())
-        .replace("{count}", &n.to_string());
-        let short = format!("{i}/{n}");
-        (full, short)
-    });
-    if let Some((full, short)) = progress {
-        let left_full_w = chip.width() + from.as_ref().map_or(0, |f| f.width());
-        for tag in [&full, &short] {
-            if left_full_w + SHEET_GAP + tag.width() <= w {
-                let mut spans = left_spans(left_full_w);
-                let used: usize = spans.iter().map(|s| s.content.width()).sum();
-                let fill = w.saturating_sub(used + tag.width());
-                spans.push(Span::raw(" ".repeat(fill)));
-                spans.push(Span::styled(tag.clone(), dim()));
-                return clip_line(Line::from(spans), w);
-            }
-        }
-        if w >= short.width() + SHEET_GAP + 6 {
-            let max_left = w - short.width() - SHEET_GAP;
-            let mut spans = left_spans(max_left);
-            let used: usize = spans.iter().map(|s| s.content.width()).sum();
-            let fill = w.saturating_sub(used + short.width());
-            spans.push(Span::raw(" ".repeat(fill)));
-            spans.push(Span::styled(short, dim()));
-            return clip_line(Line::from(spans), w);
-        }
+        _ => Line::from(Span::styled(fit(&chip, w), bold)),
     }
-    clip_line(Line::from(left_spans(w)), w)
+}
+
+/// A question's place in its request, `Question 2 of 3`, and its short
+/// form; without a header the title already says `Question`.
+fn question_counts(q: &QuestionDialog) -> Vec<String> {
+    let Some((index, count)) = q.progress.filter(|&(_, count)| count > 1) else {
+        return Vec::new();
+    };
+    let full = if q.header.trim().is_empty() {
+        copy::DIALOG_QUESTION_PROGRESS_SHORT
+    } else {
+        copy::DIALOG_QUESTION_PROGRESS
+    };
+    vec![
+        full.replace("{index}", &index.to_string())
+            .replace("{count}", &count.to_string()),
+        format!("{index}/{count}"),
+    ]
 }
 
 /// Builds a [`QuestionDialog`]'s option rows, separator, `Other` row, and
@@ -602,24 +805,27 @@ fn question_body_lines(
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let w = w.max(1);
     let glyphs = frame.glyphs();
-    let desc_sep = if frame == FrameStyle::Classic {
-        " - "
-    } else {
-        " — "
-    };
+    let classic = frame == FrameStyle::Classic;
     let prefix_w = 2 + 3 + if q.multi_select { 4 } else { 0 };
     let label_room = w.saturating_sub(prefix_w).max(1);
+    // Descriptions stand in one column beside the labels where every one
+    // fits there, and otherwise each under its label.
+    let column = q
+        .options
+        .iter()
+        .map(|opt| clean_question_inline(&opt.label).width())
+        .max()
+        .unwrap_or(0);
     let inline_desc = w > prefix_w + 4
+        && column <= label_room
         && q.options.iter().all(|opt| {
-            let label = clean_question_inline(&opt.label);
-            match opt.description.as_deref().filter(|d| !d.trim().is_empty()) {
-                Some(desc) => {
+            opt.description
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .is_none_or(|desc| {
                     !desc.contains('\n')
-                        && label.width() + desc_sep.width() + clean_question_inline(desc).width()
-                            <= label_room
-                }
-                None => label.width() <= label_room,
-            }
+                        && column + SHEET_GAP + clean_question_inline(desc).width() <= label_room
+                })
         });
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -628,23 +834,13 @@ fn question_body_lines(
     for (i, opt) in q.options.iter().enumerate() {
         let start = lines.len();
         let active = selected == i;
-        let ptr = Span::styled(
-            if active { "▸ " } else { "  " },
-            accent().add_modifier(Modifier::BOLD),
-        );
+        let ptr = sheet_pointer(active, classic, tones);
         let num_text = if i < 9 {
             format!("{}. ", i + 1)
         } else {
             "   ".to_owned()
         };
-        let num = Span::styled(
-            num_text,
-            if active {
-                accent().add_modifier(Modifier::BOLD)
-            } else {
-                dim()
-            },
-        );
+        let num = Span::styled(num_text, if active { sheet_accent(tones) } else { dim() });
         let box_span = q.multi_select.then(|| {
             let on = ticked.get(i).copied().unwrap_or(false);
             let style = if on {
@@ -654,11 +850,7 @@ fn question_body_lines(
             };
             Span::styled(if on { "[x] " } else { "[ ] " }, style)
         });
-        let label_style = if active {
-            accent().add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().add_modifier(Modifier::BOLD)
-        };
+        let label_style = sheet_label(active, tones);
         let label = clean_question_inline(&opt.label);
         let desc_opt = opt.description.as_deref().filter(|d| !d.trim().is_empty());
 
@@ -667,8 +859,8 @@ fn question_body_lines(
             if let Some(b) = box_span {
                 spans.push(b);
             }
-            spans.push(Span::styled(label, label_style));
-            spans.push(Span::styled(desc_sep, dim()));
+            spans.push(Span::styled(pad(&label, column), label_style));
+            spans.push(Span::raw(" ".repeat(SHEET_GAP)));
             spans.push(Span::styled(clean_question_inline(desc), dim()));
             lines.push(clip_line(Line::from(spans), w));
         } else {
@@ -721,31 +913,21 @@ fn question_body_lines(
     {
         let start = lines.len();
         let active = selected == q.other_row();
-        let ptr = Span::styled(
-            if active { "▸ " } else { "  " },
-            accent().add_modifier(Modifier::BOLD),
-        );
+        let ptr = sheet_pointer(active, classic, tones);
         let room = w.saturating_sub(2);
-        let full = format!(
-            "{} {}",
-            copy::DIALOG_QUESTION_OTHER,
-            copy::DIALOG_QUESTION_OTHER_HINT
-        );
-        let row_line = if active {
+        let hint = sheet_words(copy::DIALOG_QUESTION_OTHER_HINT, classic);
+        let full = format!("{} {hint}", copy::DIALOG_QUESTION_OTHER);
+        let row_line = if full.width() <= room {
             Line::from(vec![
                 ptr,
-                Span::styled(fit(&full, room), accent().add_modifier(Modifier::BOLD)),
-            ])
-        } else if copy::DIALOG_QUESTION_OTHER.width() + 1 + copy::DIALOG_QUESTION_OTHER_HINT.width()
-            <= room
-        {
-            Line::from(vec![
-                ptr,
-                Span::raw(copy::DIALOG_QUESTION_OTHER),
-                Span::styled(format!(" {}", copy::DIALOG_QUESTION_OTHER_HINT), dim()),
+                Span::styled(copy::DIALOG_QUESTION_OTHER, sheet_label(active, tones)),
+                Span::styled(format!(" {hint}"), dim()),
             ])
         } else {
-            Line::from(vec![ptr, Span::raw(fit(&full, room))])
+            Line::from(vec![
+                ptr,
+                Span::styled(fit(&full, room), sheet_label(active, tones)),
+            ])
         };
         lines.push(clip_line(row_line, w));
         row_spans.push((start, lines.len()));
@@ -760,18 +942,10 @@ fn question_body_lines(
             " ({})",
             copy::DIALOG_QUESTION_CHOSEN.replace("{count}", &chosen.to_string())
         );
-        let ptr = Span::styled(
-            if active { "▸ " } else { "  " },
-            accent().add_modifier(Modifier::BOLD),
-        );
+        let ptr = sheet_pointer(active, classic, tones);
         let room = w.saturating_sub(2);
         let full = format!("{}{count_str}", copy::DIALOG_QUESTION_DONE);
-        let row_line = if active {
-            Line::from(vec![
-                ptr,
-                Span::styled(fit(&full, room), accent().add_modifier(Modifier::BOLD)),
-            ])
-        } else if copy::DIALOG_QUESTION_DONE.width() + count_str.width() <= room {
+        let row_line = if full.width() <= room {
             let count_style = if chosen > 0 {
                 current_style(tones)
             } else {
@@ -779,16 +953,13 @@ fn question_body_lines(
             };
             Line::from(vec![
                 ptr,
-                Span::styled(
-                    copy::DIALOG_QUESTION_DONE,
-                    Style::new().add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(copy::DIALOG_QUESTION_DONE, sheet_label(active, tones)),
                 Span::styled(count_str, count_style),
             ])
         } else {
             Line::from(vec![
                 ptr,
-                Span::styled(fit(&full, room), Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(fit(&full, room), sheet_label(active, tones)),
             ])
         };
         lines.push(clip_line(row_line, w));
@@ -930,20 +1101,24 @@ fn sheet_columns(
     }
 }
 
-/// The open dialog ([`crate::dialog`]), in the approval panel's place: at
-/// most [`SHEET_WIDTH`] columns, in a dim frame where it fits; its title
-/// bold; a list's note, filter row (`>` and what is typed, or what typing does),
-/// rows under their groups' headings with the selection's `▸`, aligned
-/// label, fact, and `Current` columns, and a dim detail, the selected
-/// row's description, and keys with the selection's position. A long list
-/// scrolls only when the selection would leave it, and its edges say how
-/// many rows they hide. A secret field is drawn as one `•` per character
-/// typed, at every width.
+/// The open dialog ([`crate::dialog`]), in the approval panel's place and
+/// drawn as it is: at most [`SHEET_WIDTH`] columns, in [`sheet_frame`]'s
+/// frame where it fits, its title in the top edge beside the selection's
+/// position, the field's step, or the question's place, and its keys in the
+/// bottom edge. A title too long for the edge, and any title without the
+/// frame, takes the first row instead, and the keys without the frame the
+/// last. Inside, a list has its note, filter row (`>` and what is typed, or
+/// what typing does), rows under their groups' headings with the
+/// selection's mark, aligned label, fact, and `Current` columns, a dim
+/// detail, and the selected row's description. A long list scrolls only
+/// when the selection would leave it, and its edges say how many rows they
+/// hide. A secret field is drawn as one `•` per character typed, at every
+/// width.
 ///
 /// Records the dialog as on screen only when its title, every row around
-/// its body, its keys, and (for a list or an information sheet) at least
-/// one body line fit, so the keyboard is handed to it only once the
-/// selection and its keys are shown.
+/// its body, its keys, and (for a list, a question, or an information
+/// sheet) at least one body line fit, so the keyboard is handed to it only
+/// once the selection and its keys are shown.
 fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
     app.dialog_on_screen = None;
     if area.is_empty() || app.approval().is_some() {
@@ -958,71 +1133,40 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
     };
     let clean = |text: &str| editor::sanitize(text).replace(['\n', '\t'], " ");
     let width = area.width.min(SHEET_WIDTH);
+    let classic = frame_style == FrameStyle::Classic;
     let mut chrome = sheet_chrome(dialog, width);
     // If a question's wrapped text is too tall to pin above the options,
     // move the question lines into the scrollable body so it never clips
     // or prevents keyboard arming.
     let mut question_in_head = true;
     if matches!(dialog.request.kind, DialogKind::Question(_))
-        && usize::from(area.height) < chrome + 3
+        && usize::from(area.height) < sheet_outside(dialog, width, false) + chrome + 3
     {
         question_in_head = false;
-        chrome = 2;
+        chrome = 0;
     }
-    let least = chrome + usize::from(!matches!(dialog.request.kind, DialogKind::Field(_)));
-    let framed = width >= SHEET_FRAME_COLUMNS && usize::from(area.height) >= least + 2;
-    let inner = if framed {
-        let frame = dim();
-        let horizontal = glyphs.horizontal.repeat(usize::from(width - 2));
-        line(
-            buf,
-            Rect::new(area.x, area.y, width, 1),
-            Line::styled(
-                format!("{}{horizontal}{}", glyphs.top_left, glyphs.top_right),
-                frame,
-            ),
-        );
-        line(
-            buf,
-            Rect::new(area.x, area.bottom() - 1, width, 1),
-            Line::styled(
-                format!("{}{horizontal}{}", glyphs.bottom_left, glyphs.bottom_right),
-                frame,
-            ),
-        );
-        for y in area.y + 1..area.bottom() - 1 {
-            line(
-                buf,
-                Rect::new(area.x, y, 1, 1),
-                Line::styled(glyphs.vertical, frame),
-            );
-            line(
-                buf,
-                Rect::new(area.x + width - 1, y, 1, 1),
-                Line::styled(glyphs.vertical, frame),
-            );
-        }
-        Rect::new(area.x + 2, area.y + 1, width - 4, area.height - 2)
-    } else {
-        Rect::new(area.x, area.y, width, area.height)
+    let least = |framed: bool| {
+        sheet_outside(dialog, width, framed)
+            + chrome
+            + usize::from(!matches!(dialog.request.kind, DialogKind::Field(_)))
     };
+    let framed = width >= SHEET_FRAME_COLUMNS && usize::from(area.height) >= least(true);
+    let area = Rect::new(area.x, area.y, width, area.height);
+    let inner = if framed { sheet_inner(area) } else { area };
     let w = usize::from(inner.width);
-    let body_rows = usize::from(inner.height).saturating_sub(chrome);
-    let whole = usize::from(inner.height) >= least && usize::from(inner.width) >= SHEET_MIN_INNER;
-    let title_style = Token::Notice.style(tones).add_modifier(Modifier::BOLD);
+    let body_rows =
+        usize::from(area.height).saturating_sub(sheet_outside(dialog, width, framed) + chrome);
+    let whole = usize::from(area.height) >= least(framed) && w >= SHEET_MIN_INNER;
+    let edge_title = framed && title_in_edge(dialog, width);
+    let title = dialog_title(dialog, w);
     let mut head: Vec<Line> = Vec::new();
     let mut body: Vec<Line> = Vec::new();
     let mut tail: Vec<Line> = Vec::new();
-    // A field's footer says what its answer waits on.
+    // What a field's answer waits on, said before its keys.
     let mut field_working: Option<String> = None;
-    let mut footer_candidates: Option<&'static [&'static str]> = None;
-    let (keys, short, position): (Cow<'static, str>, Cow<'static, str>, _) = match dialog
-        .request
-        .kind
-        .clone()
-    {
+    let mut field_action = String::new();
+    let (keys, counts): (DialogKeys, Vec<String>) = match dialog.request.kind.clone() {
         DialogKind::List(list) => {
-            head.push(Line::styled(fit(&clean(&list.title), w), title_style));
             if let Some(note) = &list.note {
                 for row in sheet_text(note, width) {
                     head.push(Line::styled(fit(&row, w), dim()));
@@ -1032,13 +1176,12 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
             let search = dialog.search.clone().filter(|_| list.search.is_some());
             if let Some(view) = &search {
                 head.push(match &view.error {
-                    Some(error) => Line::styled(
-                        fit(&clean(&error.message()), w),
-                        Style::new().fg(Color::Yellow),
-                    ),
+                    Some(error) => {
+                        Line::styled(fit(&clean(&error.message()), w), sheet_error(tones))
+                    }
                     None => Line::styled(
                         fit(
-                            &copy::SESSION_SEARCH_STATE
+                            &sheet_words(copy::SESSION_SEARCH_STATE, classic)
                                 .replace(
                                     "{order}",
                                     match view.order {
@@ -1054,23 +1197,19 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                 });
             }
             if list.filterable {
-                let prompt = Span::styled("> ", accent().add_modifier(Modifier::BOLD));
                 let placeholder = if search.is_some() {
                     copy::SESSION_SEARCH_FILTER
                 } else {
                     copy::DIALOG_FILTER
                 };
-                head.push(if dialog.filter().is_empty() {
-                    Line::from(vec![
-                        prompt,
-                        Span::styled(fit(placeholder, w.saturating_sub(2)), dim()),
-                    ])
-                } else {
-                    Line::from(vec![
-                        prompt,
-                        Span::raw(fit_start(&clean(dialog.filter()), w.saturating_sub(2))),
-                    ])
-                });
+                let mut spans = sheet_input(&clean(dialog.filter()), false, tones, w);
+                if dialog.filter().is_empty() {
+                    spans.push(Span::styled(
+                        fit(&sheet_words(placeholder, classic), w.saturating_sub(2)),
+                        dim(),
+                    ));
+                }
+                head.push(Line::from(spans));
             }
             let rows = dialog.rows();
             if dialog.selected >= rows.len() {
@@ -1100,7 +1239,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     .filter(|l| matches!(l, ListLine::Row { .. }))
                     .count()
             };
-            // A section's heading is the accent's, and the headings of its
+            // A section's heading is bold and the accent's, and the headings of its
             // groups are indented under it.
             let sectioned = list.items.iter().any(|item| item.section.is_some());
             let titled = |name: &str, count: usize, inset: usize, style: Style| -> Line<'static> {
@@ -1112,7 +1251,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     Span::styled(name, style),
                     Span::styled(
                         fit(
-                            &format!("{rest}{}", "─".repeat(rule)),
+                            &format!("{rest}{}", glyphs.horizontal.repeat(rule)),
                             w.saturating_sub(w.min(inset + rest.width())),
                         ),
                         dim(),
@@ -1132,7 +1271,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     list.items[section].section.as_deref().unwrap_or(""),
                     count,
                     0,
-                    accent().add_modifier(Modifier::BOLD),
+                    sheet_accent(tones),
                 )
             };
             if rows.is_empty() {
@@ -1143,12 +1282,15 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     Some(_) => copy::SESSION_SEARCH_NO_MATCH,
                     None => copy::DIALOG_NO_MATCH,
                 };
-                body.push(Line::styled(fit(&format!("  {empty}"), w), dim()));
+                body.push(Line::styled(
+                    fit(&format!("  {}", sheet_words(empty, classic)), w),
+                    dim(),
+                ));
             }
             if edges {
                 let above = hidden(&lines[..top]);
                 let more = if above > 0 {
-                    format!("↑ {above} {}", copy::DIALOG_MORE)
+                    sheet_words(&format!("↑ {above} {}", copy::DIALOG_MORE), classic)
                 } else {
                     String::new()
                 };
@@ -1185,15 +1327,8 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     ListLine::Row { row, index } => {
                         let item = &list.items[index];
                         let active = row == dialog.selected;
-                        let mut spans = vec![Span::styled(
-                            if active { "▸ " } else { "  " },
-                            accent().add_modifier(Modifier::BOLD),
-                        )];
-                        let label_style = if active {
-                            accent().add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::new()
-                        };
+                        let mut spans = vec![sheet_pointer(active, classic, tones)];
+                        let label_style = sheet_label(active, tones);
                         let label = clean(&item.label);
                         if columns.fixed {
                             spans.push(Span::styled(pad(&label, columns.label), label_style));
@@ -1201,13 +1336,12 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                         } else {
                             spans.push(Span::styled(fit(&label, columns.label), label_style));
                         }
-                        let fact_style = if active { Style::new() } else { dim() };
                         for (column, fact_w) in columns.facts.iter().enumerate() {
                             if *fact_w == 0 {
                                 continue;
                             }
                             let fact = item.facts.get(column).map(|f| clean(f)).unwrap_or_default();
-                            spans.push(Span::styled(pad_start(&fact, *fact_w), fact_style));
+                            spans.push(Span::styled(pad_start(&fact, *fact_w), dim()));
                             spans.push(Span::raw(" ".repeat(SHEET_GAP)));
                         }
                         if columns.status > 0 {
@@ -1226,10 +1360,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                             let used: usize = spans.iter().map(|span| span.content.width()).sum();
                             let room = w.saturating_sub(used);
                             if room > 1 {
-                                spans.push(Span::styled(
-                                    fit_middle(&clean(detail), room),
-                                    fact_style,
-                                ));
+                                spans.push(Span::styled(fit_middle(&clean(detail), room), dim()));
                             }
                         }
                         body.push(Line::from(spans));
@@ -1241,7 +1372,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                 body.push(Line::styled(
                     fit(
                         &if below > 0 {
-                            format!("  ↓ {below} {}", copy::DIALOG_MORE)
+                            sheet_words(&format!("  ↓ {below} {}", copy::DIALOG_MORE), classic)
                         } else {
                             String::new()
                         },
@@ -1261,24 +1392,17 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     dim(),
                 ));
             }
-            let position =
-                (!rows.is_empty()).then(|| format!("{}/{}", dialog.selected + 1, rows.len()));
-            if list.saves_default {
-                (
-                    copy::DIALOG_LIST_SAVE_KEYS.into(),
-                    copy::DIALOG_LIST_SAVE_KEYS_SHORT.into(),
-                    position,
-                )
-            } else {
-                (
-                    copy::DIALOG_LIST_KEYS.into(),
-                    copy::DIALOG_LIST_KEYS_SHORT.into(),
-                    position,
-                )
-            }
+            let position = format!("{}/{}", dialog.selected + 1, rows.len());
+            (
+                if list.saves_default {
+                    copy::DIALOG_LIST_SAVE_KEYS
+                } else {
+                    copy::DIALOG_LIST_KEYS
+                },
+                (!rows.is_empty()).then_some(position).into_iter().collect(),
+            )
         }
         DialogKind::Field(field) => {
-            head.push(field_title(&field, &clean, title_style, w));
             for row in sheet_text(&field.prompt, width) {
                 head.push(Line::raw(fit(&row, w)));
             }
@@ -1298,16 +1422,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                 let skip = chars.len().saturating_sub(room);
                 chars[skip..].iter().collect()
             };
-            let mut spans = vec![
-                Span::styled("> ", accent().add_modifier(Modifier::BOLD)),
-                Span::raw(fit_start(&tail_text, room)),
-            ];
-            if caret {
-                spans.push(Span::styled(
-                    " ",
-                    Style::new().add_modifier(Modifier::REVERSED),
-                ));
-            }
+            let mut spans = sheet_input(&tail_text, caret, tones, w);
             if let Some(placeholder) = field.placeholder.as_deref().filter(|_| shown.is_empty()) {
                 let room = w.saturating_sub(3);
                 if room > 1 {
@@ -1317,7 +1432,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
             head.push(Line::from(spans));
             if let Some(error) = &field.error {
                 for row in sheet_text(error, width) {
-                    head.push(Line::styled(fit(&row, w), Style::new().fg(Color::Yellow)));
+                    head.push(Line::styled(fit(&row, w), sheet_error(tones)));
                 }
             }
             if let Some(hint) = &field.hint {
@@ -1325,21 +1440,19 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     head.push(Line::styled(fit(&row, w), dim()));
                 }
             }
-            let action = field.action.as_deref().unwrap_or(copy::DIALOG_FIELD_ACTION);
-            field_working = field
-                .working
-                .as_deref()
-                .map(|working| copy::DIALOG_WORKING.replace("{working}", &clean(working)));
-            (
-                copy::DIALOG_FIELD_KEYS.replace("{action}", action).into(),
-                copy::DIALOG_FIELD_KEYS_SHORT
-                    .replace("{action}", action)
-                    .into(),
-                None,
-            )
+            field_action = clean(field.action.as_deref().unwrap_or(copy::DIALOG_FIELD_ACTION));
+            field_working = field.working.as_deref().map(clean);
+            let counts = field.step.map_or_else(Vec::new, |(index, count)| {
+                vec![
+                    copy::DIALOG_FIELD_STEP
+                        .replace("{index}", &index.to_string())
+                        .replace("{count}", &count.to_string()),
+                    format!("{index}/{count}"),
+                ]
+            });
+            (copy::DIALOG_FIELD_KEYS, counts)
         }
         DialogKind::Info(info) => {
-            head.push(Line::styled(fit(&clean(&info.title), w), title_style));
             let rendered = info_rows(&info, w);
             let total = rendered.len();
             let page = body_rows.max(1);
@@ -1353,21 +1466,12 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     dialog.top + 1,
                     (dialog.top + body_rows).min(total)
                 );
-                (
-                    copy::DIALOG_INFO_SCROLL_KEYS.into(),
-                    copy::DIALOG_INFO_KEYS.into(),
-                    Some(shown),
-                )
+                (copy::DIALOG_INFO_SCROLL_KEYS, vec![shown])
             } else {
-                (
-                    copy::DIALOG_INFO_KEYS.into(),
-                    copy::DIALOG_INFO_KEYS.into(),
-                    None,
-                )
+                (copy::DIALOG_INFO_KEYS, Vec::new())
             }
         }
         DialogKind::Question(q) => {
-            head.push(question_title(&q, title_style, w));
             let q_lines: Vec<Line<'static>> = question_text_lines(&q.question, w)
                 .into_iter()
                 .map(|row| Line::raw(fit(&row, w)))
@@ -1402,7 +1506,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                 body.push(Line::styled(
                     fit(
                         &if top > 0 {
-                            format!("  ↑ {top} {}", copy::DIALOG_MORE)
+                            sheet_words(&format!("  ↑ {top} {}", copy::DIALOG_MORE), classic)
                         } else {
                             String::new()
                         },
@@ -1417,7 +1521,7 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                 body.push(Line::styled(
                     fit(
                         &if below > 0 {
-                            format!("  ↓ {below} {}", copy::DIALOG_MORE)
+                            sheet_words(&format!("  ↓ {below} {}", copy::DIALOG_MORE), classic)
                         } else {
                             String::new()
                         },
@@ -1426,45 +1530,51 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
                     dim(),
                 ));
             }
-            footer_candidates = Some(if q.multi_select {
-                &[
-                    copy::DIALOG_QUESTION_MULTI_KEYS,
-                    copy::DIALOG_QUESTION_MULTI_KEYS_MED,
-                    copy::DIALOG_QUESTION_MULTI_KEYS_SHORT,
-                    copy::DIALOG_QUESTION_MULTI_KEYS_NARROW,
-                    copy::DIALOG_KEYS_TINY,
-                ]
-            } else if q.options.is_empty() {
-                &[copy::DIALOG_QUESTION_KEYS_SHORT, copy::DIALOG_KEYS_TINY]
+            let keys = if q.options.is_empty() {
+                copy::DIALOG_QUESTION_TYPED_KEYS
+            } else if q.multi_select {
+                copy::DIALOG_QUESTION_MULTI_KEYS
             } else {
-                &[
-                    copy::DIALOG_QUESTION_KEYS,
-                    copy::DIALOG_QUESTION_KEYS_MED,
-                    copy::DIALOG_QUESTION_KEYS_SHORT,
-                    copy::DIALOG_KEYS_TINY,
-                ]
-            });
-            (
-                copy::DIALOG_QUESTION_KEYS.into(),
-                copy::DIALOG_QUESTION_KEYS_SHORT.into(),
-                None,
-            )
+                copy::DIALOG_QUESTION_KEYS
+            };
+            (keys, question_counts(&q))
         }
     };
+    let keys = DialogKeys {
+        act: keys.act.map(|(key, does)| {
+            let own = !field_action.is_empty();
+            (key, if own { field_action.as_str() } else { does })
+        }),
+        ..keys
+    };
+    let keys_room = if framed { edge_title_room(width, 0) } else { w };
     let footer = if dialog.answered {
-        let waiting = field_working.as_deref().unwrap_or(copy::DIALOG_WAITING);
-        sheet_footer(waiting, copy::DIALOG_WAITING, None, w)
+        let working = field_working.as_deref().unwrap_or(copy::DIALOG_WAITING);
+        let states = [working, copy::DIALOG_WAITING];
+        sheet_keys(&states, &copy::DIALOG_WAITING_KEYS, classic, keys_room)
     } else if !ready {
-        sheet_footer(copy::DIALOG_PREPARING, copy::DIALOG_PREPARING, None, w)
-    } else if let Some(candidates) = footer_candidates {
-        sheet_footer_from(candidates, position, w)
+        let states = [copy::DIALOG_PREPARING];
+        sheet_keys(&states, &copy::DIALOG_WAITING_KEYS, classic, keys_room)
     } else {
-        sheet_footer(&keys, &short, position, w)
+        sheet_keys(&[], &keys, classic, keys_room)
     };
     let id = dialog.request.id;
+    if !framed {
+        head.insert(0, sheet_title_row(title, &counts, w));
+        line(
+            buf,
+            Rect::new(area.x, area.bottom() - 1, area.width, 1),
+            footer,
+        );
+    } else if edge_title {
+        sheet_frame(buf, area, glyphs, Some(title), &counts, footer);
+    } else {
+        head.insert(0, title);
+        sheet_frame(buf, area, glyphs, None, &counts, footer);
+    }
     // Top to bottom; short of rows, the body gives way first, and the
     // keys keep the last row.
-    let room = usize::from(inner.height).saturating_sub(1);
+    let room = usize::from(inner.height).saturating_sub(usize::from(!framed));
     let rows_drawn = head
         .into_iter()
         .chain(body.into_iter().take(body_rows))
@@ -1473,42 +1583,8 @@ fn render_dialog(app: &mut State, area: Rect, buf: &mut Buffer) {
     for (y, row) in (inner.y..).zip(rows_drawn) {
         line(buf, Rect::new(inner.x, y, inner.width, 1), row);
     }
-    if inner.height > 0 {
-        line(
-            buf,
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-            footer,
-        );
-    }
     if whole {
         app.dialog_on_screen = Some(id);
-    }
-}
-
-/// A field's title row, `w` cells wide: the title bold, and its step dim at
-/// the right where both fit with a gap.
-fn field_title(
-    field: &FieldDialog,
-    clean: &dyn Fn(&str) -> String,
-    title_style: Style,
-    w: usize,
-) -> Line<'static> {
-    let title = clean(&field.title);
-    let step = field.step.map(|(index, count)| {
-        copy::DIALOG_FIELD_STEP
-            .replace("{index}", &index.to_string())
-            .replace("{count}", &count.to_string())
-    });
-    match step {
-        Some(step) if title.width() + SHEET_GAP + step.width() <= w => {
-            let fill = w - title.width() - step.width();
-            Line::from(vec![
-                Span::styled(title, title_style),
-                Span::raw(" ".repeat(fill)),
-                Span::styled(step, dim()),
-            ])
-        }
-        _ => Line::styled(fit(&title, w), title_style),
     }
 }
 
@@ -1545,32 +1621,123 @@ enum DetailKind {
     Argument,
 }
 
-/// Whether the panel draws its frame: where it is wide and tall enough to
-/// keep a whole panel inside it.
-fn approval_framed(width: u16, height: u16, least: usize) -> bool {
-    width >= SHEET_FRAME_COLUMNS && usize::from(height) >= least + 2
+/// Cells the title's edge keeps for the queue's length, `1/999`, whether or
+/// not others wait, so one that joins the queue never moves the title.
+const APPROVAL_COUNT_CELLS: usize = 5;
+
+/// What names the request at the panel's top.
+struct ApprovalHead {
+    /// The title: the mark, which tool wants what wider access, and the
+    /// call's id with the `codemode` call it came from, where both fit
+    /// whole after it. One line for the frame's top edge, or as many rows
+    /// as it wraps to, so the tool and the access are never cut.
+    title: Vec<Line<'static>>,
+    /// Whether the title goes in the top edge.
+    in_edge: bool,
+    /// A row for the call's id and its `codemode` call when they do not fit
+    /// after the title.
+    call: Option<Line<'static>>,
 }
 
-/// The rows of the panel's chrome with `choices` answers: the title, at
-/// least one detail row, the answers, and the keys.
-fn approval_least(choices: usize) -> usize {
-    3 + choices
+impl ApprovalHead {
+    fn new(app: &State, approval: &Approval, width: u16, framed: bool) -> Self {
+        let clean = |text: &str| editor::sanitize(text).replace(['\n', '\t'], " ");
+        let tool = clean(&approval.tool);
+        let title = match &approval.access {
+            Some(access) => format!("{tool} {} {}", copy::APPROVAL_WANTS, clean(access)),
+            None => format!("{tool} {}", copy::APPROVAL_CONFIRM_TITLE),
+        };
+        let mark = if app.frame == FrameStyle::Classic {
+            "? "
+        } else {
+            "◆ "
+        };
+        let edge = edge_title_room(width, APPROVAL_COUNT_CELLS);
+        let in_edge = framed && mark.width() + title.width() <= edge;
+        let row = usize::from(if framed {
+            width.saturating_sub(4)
+        } else {
+            width
+        });
+        let (parts, room) = if in_edge {
+            (vec![title], edge)
+        } else if framed {
+            (transcript::wrap(&title, row.saturating_sub(2)), row)
+        } else {
+            // Without an edge the queue's length sits beside the title.
+            (
+                transcript::wrap(&title, row.saturating_sub(2)),
+                row.saturating_sub(SHEET_GAP + APPROVAL_COUNT_CELLS),
+            )
+        };
+        let mut title: Vec<Line> = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, part)| {
+                Line::from(vec![
+                    Span::styled(
+                        if i == 0 { mark } else { "  " },
+                        Token::Notice.style(app.tones),
+                    ),
+                    Span::styled(part, Style::new().add_modifier(Modifier::BOLD)),
+                ])
+            })
+            .collect();
+        let id = clean(&approval.call_id);
+        let from = approval.parent_call_id.as_deref().map(|parent| {
+            let parent = short_id(&clean(parent));
+            format!("  {} {parent}", copy::APPROVAL_FROM_CODEMODE)
+        });
+        let from = from.unwrap_or_default();
+        let mut call = None;
+        if let Some(last) = title.last_mut()
+            && last.width() + SHEET_GAP + id.width() + from.width() <= room
+        {
+            last.spans
+                .push(Span::styled(format!("  {id}{from}"), dim()));
+        } else {
+            // The codemode call it came from shows only whole: the call's
+            // own id already holds it.
+            let id = format!("  {}", fit(&id, row.saturating_sub(2)));
+            let whole = id.width() + from.width() <= row;
+            let text = if whole { format!("{id}{from}") } else { id };
+            call = Some(Line::from(Span::styled(text, dim())));
+        }
+        Self {
+            title,
+            in_edge,
+            call,
+        }
+    }
+
+    /// The rows the title, the keys, and the frame take.
+    fn outside(&self, framed: bool) -> usize {
+        match (framed, self.in_edge) {
+            (true, true) => 2,
+            (true, false) => 2 + self.title.len(),
+            (false, _) => 1 + self.title.len(),
+        }
+    }
 }
 
-/// The rows the approval panel wants: its frame, its title, its detail up
-/// to [`APPROVAL_DETAIL_ROWS`], its answers, and its keys. The count does
-/// not change while the same request shows, typing a note included.
+/// The rows the approval panel wants: its frame with its title and keys,
+/// its call's id where the title leaves it out, its detail up to
+/// [`APPROVAL_DETAIL_ROWS`], and its answers. The count does not change
+/// while the same request shows, typing a note included.
 fn approval_rows(app: &State, width: u16) -> u16 {
     let Some(approval) = app.approval() else {
         return 0;
     };
+    let width = width.min(SHEET_WIDTH);
     let choices = approval_choices(approval).len();
     let framed = width >= SHEET_FRAME_COLUMNS;
+    let head = ApprovalHead::new(app, approval, width, framed);
     let inner = if framed { width - 4 } else { width };
     let detail = approval_detail(app, inner.saturating_sub(DETAIL_INDENT))
         .len()
         .clamp(1, APPROVAL_DETAIL_ROWS);
-    u16::try_from(detail + 2 + choices + if framed { 2 } else { 0 }).unwrap_or(u16::MAX)
+    let rows = head.outside(framed) + usize::from(head.call.is_some()) + detail + choices;
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 /// Cells the detail sits in from the panel's edge, under the title's text
@@ -1670,16 +1837,17 @@ fn choice_text(choice: ApprovalChoice) -> (&'static str, &'static str) {
     }
 }
 
-/// The approval panel for the displayed request, in a dim frame where it
-/// fits. Its title says, in the waiting tone, which tool wants what wider
-/// access, with the call's id, the queue's length when others wait, and
-/// the codemode call it came from when that fits. Under it the detail
+/// The approval panel for the displayed request, at most [`SHEET_WIDTH`]
+/// columns wide, in the frame the sheets share ([`sheet_frame`]) where it
+/// fits. Its title ([`ApprovalHead`]) says, after a mark in the waiting
+/// tone, which tool wants what wider access, with the call's id and the
+/// queue's length when others wait. Under it the detail
 /// ([`approval_detail`]), scrolled to [`State::approval_scroll`] with a row
 /// that says where while it does not all fit; then the answers, each with
-/// its key, the chosen one marked; then the keys. While `n` types a note,
-/// the answers' rows hold the note instead, so the panel keeps its height.
-/// Records which request it showed whole: its title, at least one detail
-/// row, its answers, and its keys.
+/// its key, the chosen one marked as a list's selection is; and the keys in
+/// the bottom edge. While `n` types a note, the answers' rows hold the note
+/// instead, so the panel keeps its height. Records which request it showed
+/// whole: its title, at least one detail row, its answers, and its keys.
 fn render_approval(app: &mut State, area: Rect, buf: &mut Buffer) {
     app.approval_on_screen = None;
     let Some(approval) = app.approval().cloned() else {
@@ -1688,90 +1856,48 @@ fn render_approval(app: &mut State, area: Rect, buf: &mut Buffer) {
     if area.is_empty() {
         return;
     }
+    let area = Rect::new(area.x, area.y, area.width.min(SHEET_WIDTH), area.height);
     let classic = app.frame == FrameStyle::Classic;
-    let glyphs = app.frame.glyphs();
     let tones = app.tones;
     let choices = approval_choices(&approval);
-    let least = approval_least(choices.len());
-    let inner = if approval_framed(area.width, area.height, least) {
-        let frame = dim();
-        let horizontal = glyphs.horizontal.repeat(usize::from(area.width - 2));
-        line(
-            buf,
-            Rect::new(area.x, area.y, area.width, 1),
-            Line::styled(
-                format!("{}{horizontal}{}", glyphs.top_left, glyphs.top_right),
-                frame,
-            ),
-        );
-        line(
-            buf,
-            Rect::new(area.x, area.bottom() - 1, area.width, 1),
-            Line::styled(
-                format!("{}{horizontal}{}", glyphs.bottom_left, glyphs.bottom_right),
-                frame,
-            ),
-        );
-        for y in area.y + 1..area.bottom() - 1 {
-            line(
-                buf,
-                Rect::new(area.x, y, 1, 1),
-                Line::styled(glyphs.vertical, frame),
-            );
-            line(
-                buf,
-                Rect::new(area.right() - 1, y, 1, 1),
-                Line::styled(glyphs.vertical, frame),
-            );
-        }
-        Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2)
-    } else {
-        area
-    };
+    let height = usize::from(area.height);
+    // Framed where a whole panel fits inside the frame.
+    let mut head = ApprovalHead::new(app, &approval, area.width, true);
+    let framed = area.width >= SHEET_FRAME_COLUMNS && height > head.outside(true) + choices.len();
+    if !framed {
+        head = ApprovalHead::new(app, &approval, area.width, false);
+    }
+    let inner = if framed { sheet_inner(area) } else { area };
     let width = usize::from(inner.width);
-    let clean = |text: &str| editor::sanitize(text).replace(['\n', '\t'], " ");
-    let waiting = Token::Notice.style(tones);
-    let tool = clean(&approval.tool);
-    let title = match &approval.access {
-        Some(access) => format!("{tool} {} {}", copy::APPROVAL_WANTS, clean(access)),
-        None => format!("{tool} {}", copy::APPROVAL_CONFIRM_TITLE),
-    };
-    let mut head = vec![
-        Span::styled(if classic { "? " } else { "◆ " }, waiting),
-        Span::styled(title, waiting.add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {}", clean(&approval.call_id)), dim()),
-    ];
-    if app.approvals.len() > 1 {
-        head.push(Span::styled(format!("  1/{}", app.approvals.len()), dim()));
+    let counts: Vec<String> = (app.approvals.len() > 1)
+        .then(|| format!("1/{}", app.approvals.len()))
+        .into_iter()
+        .collect();
+    let fixed = head.outside(framed) + choices.len();
+    let mut title = head.title;
+    let edge_title = head.in_edge.then(|| title.remove(0));
+    if !framed && let Some(last) = title.pop() {
+        title.push(sheet_title_row(last, &counts, width));
     }
-    // The codemode call it came from comes last, and only whole: the
-    // call's own id already holds it, so it gives way to the queue count.
-    if let Some(parent) = &approval.parent_call_id {
-        let from = Span::styled(
-            format!(
-                "  {} {}",
-                copy::APPROVAL_FROM_CODEMODE,
-                short_id(&clean(parent))
-            ),
-            dim(),
-        );
-        let used: usize = head.iter().map(Span::width).sum();
-        if used + from.width() <= width {
-            head.push(from);
-        }
+    let mut y = inner.y;
+    for row in title.into_iter().take(usize::from(inner.height)) {
+        line(buf, Rect::new(inner.x, y, inner.width, 1), row);
+        y += 1;
     }
-    line(
-        buf,
-        Rect::new(inner.x, inner.y, inner.width, 1),
-        Line::from(head),
-    );
-    let fixed = 2 + choices.len();
-    if usize::from(inner.height) <= fixed {
+    if height <= fixed {
         return;
+    }
+    let mut rows = height - fixed;
+    // The call's id never takes the detail's only row.
+    if let Some(call) = head.call.filter(|_| rows >= 2) {
+        line(buf, Rect::new(inner.x, y, inner.width, 1), call);
+        y += 1;
+        rows -= 1;
     }
     let detail = approval_detail(app, inner.width.saturating_sub(DETAIL_INDENT));
     let indent = DETAIL_INDENT.min(inner.width);
-    let rows = usize::from(inner.height) - fixed;
+    let detail_row =
+        |row: usize| Rect::new(inner.x + indent, y + row as u16, inner.width - indent, 1);
     // A detail longer than its rows gives its last row to where the view
     // is and the keys that move it, cut to fit, so even a narrow terminal
     // shows that more is there.
@@ -1790,37 +1916,25 @@ fn render_approval(app: &mut State, area: Rect, buf: &mut Buffer) {
             DetailKind::Heading => dim(),
             DetailKind::Reason | DetailKind::Argument => Style::new(),
         };
-        line(
-            buf,
-            Rect::new(
-                inner.x + indent,
-                inner.y + 1 + i as u16,
-                inner.width - indent,
-                1,
-            ),
-            Line::styled(row.clone(), style),
-        );
+        line(buf, detail_row(i), Line::styled(row.clone(), style));
     }
     if more {
         let position = format!(
-            "{}-{}/{} · {}",
+            "{}-{}/{}{}{}",
             first + 1,
             (first + page).min(detail.len()),
             detail.len(),
+            copy::STATUS_SEP,
             copy::APPROVAL_SCROLL
         );
+        let position = sheet_words(&position, classic);
         line(
             buf,
-            Rect::new(
-                inner.x + indent,
-                inner.y + 1 + page as u16,
-                inner.width - indent,
-                1,
-            ),
+            detail_row(page),
             Line::styled(fit(&position, width - usize::from(indent)), dim()),
         );
     }
-    let top = inner.y + 1 + rows as u16;
+    let top = y + rows as u16;
     let note = app.approval_note().map(str::to_owned);
     let chosen = app.approval_choice();
     if let Some(note) = &note {
@@ -1828,24 +1942,16 @@ fn render_approval(app: &mut State, area: Rect, buf: &mut Buffer) {
             buf,
             Rect::new(inner.x, top, inner.width, 1),
             Line::styled(
-                fit(copy::APPROVAL_NOTE, width),
-                waiting.add_modifier(Modifier::BOLD),
+                fit(&sheet_words(copy::APPROVAL_NOTE, classic), width),
+                sheet_accent(tones),
             ),
         );
         // The note's end, so the caret stays in view however long it is.
-        let caret = if classic { "_" } else { "▏" };
-        let lead = if classic { "> " } else { "› " };
-        let room = width.saturating_sub(lead.width() + caret.width());
-        let shown = editor::sanitize(note).replace(['\n', '\t'], " ");
-        let shown = fit_start(&shown, room);
+        let note = editor::sanitize(note).replace(['\n', '\t'], " ");
         line(
             buf,
             Rect::new(inner.x, top + 1, inner.width, 1),
-            Line::from(vec![
-                Span::styled(lead, waiting),
-                Span::raw(shown),
-                Span::styled(caret, waiting),
-            ]),
+            Line::from(sheet_input(&note, true, tones, width)),
         );
     } else {
         // The hints line up after the longest label.
@@ -1857,30 +1963,18 @@ fn render_approval(app: &mut State, area: Rect, buf: &mut Buffer) {
         for (i, choice) in choices.iter().enumerate() {
             let selected = chosen == Some(*choice);
             let (label, hint) = choice_text(*choice);
-            let pad = " ".repeat(column - label.width());
-            let marker = match (selected, classic) {
-                (false, _) => " ",
-                (true, false) => "▸",
-                (true, true) => ">",
-            };
+            let gap = " ".repeat(column - label.width() + SHEET_GAP);
             let mut spans = vec![
-                Span::styled(format!("{marker} "), waiting),
+                sheet_pointer(selected, classic, tones),
                 Span::styled(
                     format!("{}  ", choice.key()),
-                    if selected { waiting } else { dim() },
+                    if selected { sheet_accent(tones) } else { dim() },
                 ),
-                Span::styled(
-                    label,
-                    if selected {
-                        waiting.add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new()
-                    },
-                ),
+                Span::styled(label, sheet_label(selected, tones)),
             ];
             let used: usize = spans.iter().map(Span::width).sum();
-            if !hint.is_empty() && used + pad.len() + 2 + hint.width() <= width {
-                spans.push(Span::styled(format!("{pad}  {hint}"), dim()));
+            if !hint.is_empty() && used + gap.len() + hint.width() <= width {
+                spans.push(Span::styled(format!("{gap}{hint}"), dim()));
             }
             line(
                 buf,
@@ -1889,23 +1983,29 @@ fn render_approval(app: &mut State, area: Rect, buf: &mut Buffer) {
             );
         }
     }
+    let room = if framed {
+        edge_title_room(area.width, 0)
+    } else {
+        width
+    };
     let keys = if note.is_some() {
-        copy::APPROVAL_NOTE_KEYS
+        sheet_keys(&[], &copy::APPROVAL_NOTE_KEYS, classic, room)
     } else if app.approval_armed() {
-        if classic {
-            copy::APPROVAL_KEYS_ASCII
-        } else {
-            copy::APPROVAL_KEYS
-        }
+        sheet_keys(&[], &copy::APPROVAL_KEYS, classic, room)
     } else {
         // Not armed yet: keys cannot answer, so none are offered but Esc.
-        copy::APPROVAL_PREPARING
+        let states = [copy::DIALOG_PREPARING];
+        sheet_keys(&states, &copy::DIALOG_WAITING_KEYS, classic, room)
     };
-    line(
-        buf,
-        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-        Line::styled(fit(keys, width), dim()),
-    );
+    if framed {
+        sheet_frame(buf, area, app.frame.glyphs(), edge_title, &counts, keys);
+    } else {
+        line(
+            buf,
+            Rect::new(area.x, area.bottom() - 1, area.width, 1),
+            keys,
+        );
+    }
     app.approval_on_screen = Some(approval.generation);
 }
 
@@ -1916,15 +2016,12 @@ pub fn inline_height(app: &State, width: u16, terminal_height: u16) -> u16 {
     // Keep navigation's measured viewport stable when live output settles;
     // the held controls still grow with the draft and its panels. An open
     // tray takes the body's rows down to its minimum first, so opening it
-    // scrolls the transcript as little as it can.
-    // The activity's rows come on top of the transcript's, so a running
-    // turn leaves its live rows as many as before.
-    let indicator = indicator_rows(app, rows.body);
+    // scrolls the transcript as little as it can. The activity is on the
+    // box's edge, so a turn starting or ending never changes the height.
     let body = rows.body.min(
         INLINE_BODY_ROWS
             .saturating_sub(rows.tray)
-            .max(layout::MIN_BODY_ROWS)
-            + indicator,
+            .max(layout::MIN_BODY_ROWS),
     );
     rows.total() - rows.body + body
 }
@@ -2021,10 +2118,9 @@ fn render_region(
     render_crew(app, crew_area, buf);
     render_approval(app, inset(approval_area), buf);
     render_dialog(app, inset(approval_area), buf);
-    let columns = area.width;
     render_bar(app, inset(bar), buf);
     let hidden = render_tray(app, tray_area, buf);
-    render_standing(app, columns, inset(agents), buf, hidden);
+    render_standing(app, agents, inset(agents), buf, hidden);
     render_status(app, inset(status_area), buf);
 
     let visible = usize::from(band.height);
@@ -2093,13 +2189,27 @@ fn render_region(
             })
             .map(str::to_owned)
     };
-    composer::edge(buf, rule, glyphs, Edge::Top, closed, above_label.as_deref());
+    let (activity, above_label) = if rule.is_empty() {
+        (None, None)
+    } else {
+        edge_activity(app, rule.width, above_label)
+    };
+    composer::edge(
+        buf,
+        rule,
+        glyphs,
+        Edge::Top,
+        closed,
+        activity,
+        above_label.as_deref(),
+    );
     composer::edge(
         buf,
         base_rule,
         glyphs,
         Edge::Bottom,
         closed,
+        None,
         below_label.as_deref(),
     );
 
@@ -2155,6 +2265,16 @@ fn render_region(
             ),
         );
     }
+    if rule.is_empty() && visible > 0 {
+        let used = if app.draft.is_empty() {
+            mode::placeholder(mode.placeholder, area.width, usize::from(text_width)).width()
+        } else {
+            draft.rows.get(top).map_or(0, |row| {
+                display(&app.draft.text()[row.start..row.end], limit).width()
+            })
+        };
+        render_edgeless_activity(app, Rect::new(text_x, band.y, text_width, 1), used, buf);
+    }
     if editing && visible > 0 {
         let (row, col) = draft.caret;
         let x = text_x
@@ -2172,9 +2292,9 @@ fn line(buf: &mut Buffer, area: Rect, content: Line) {
 
 /// The bar above the composer, while it has something to say: the tasks
 /// list's or one task's title, then its keys, which give way whole before
-/// the title is cut. Bake: the activity moved under the transcript's newest
-/// line and the status line to the screen's last row, so the bar is drawn
-/// only for the tray's scopes ([`layout::Needs::bar`]).
+/// the title is cut. Bake: the activity is on the box's top edge and the
+/// status line on the screen's last rows, so the bar is drawn only for the
+/// tray's scopes ([`layout::Needs::bar`]).
 fn render_bar(app: &State, area: Rect, buf: &mut Buffer) {
     if area.is_empty() {
         return;
@@ -2188,13 +2308,14 @@ fn render_bar(app: &State, area: Rect, buf: &mut Buffer) {
 }
 
 /// The status line, the screen's last rows: the session's state dot, the
-/// model, its thinking level, and the location, then under them the
-/// context's reading and the readings the user turned on, as
-/// [`status::lines`] lays them out; on one row, as [`status::line`] does,
-/// when the screen gives it only one. Left-aligned with the rows above it. Bake: it is quiet. The model is in
-/// the terminal's foreground and the rest is dim, but for the palette's
-/// colours where they mean something: the dot's state, a filling context,
-/// the cache's share, a detached branch, and the thinking level.
+/// model, its thinking level, its access, and at the row's end the location,
+/// then under them the context's reading and the readings the user turned
+/// on, as [`status::lines`] lays them out; on one row, as [`status::line`]
+/// does, when the screen gives it only one. It starts and ends where the
+/// rows above it do. Bake: it is quiet. The model is in the terminal's
+/// foreground and the rest is dim, but for the palette's colours where they
+/// mean something: the dot's state, full access, a filling context, the
+/// cache's share, a detached branch, and the thinking level.
 fn render_status(app: &State, area: Rect, buf: &mut Buffer) {
     if area.is_empty() {
         return;
@@ -2215,29 +2336,87 @@ fn render_status(app: &State, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Rows the activity takes at the foot of a body `body` rows tall: a blank
-/// row and the activity, or the activity alone on a body of fewer than
-/// three rows, so a running turn is never out of sight; none while there
-/// is nothing to say.
-fn indicator_rows(app: &State, body: u16) -> u16 {
-    if app.activity.is_none() && app.summary.is_none() {
-        0
-    } else if body >= 3 {
-        2
-    } else {
-        body.min(1)
+/// What the box's top edge, `width` cells wide, carries: the activity as its
+/// lead, and the hidden-row `label` when it still fits beside it. The activity gives
+/// way as [`activity_line`] does until its word alone is left, then the
+/// label goes, and only then is the word cut. All but a bare word leaves a
+/// rule cell more than it must, so the edge reads as one after it.
+fn edge_activity(
+    app: &State,
+    width: u16,
+    label: Option<String>,
+) -> (Option<Line<'static>>, Option<String>) {
+    let room = composer::lead_room(width, label.as_deref());
+    let Some(content) = activity_line(app, room.saturating_sub(1)) else {
+        return (None, label);
+    };
+    if content.width() <= room {
+        return (Some(content), label);
+    }
+    let room = composer::lead_room(width, None);
+    let content =
+        activity_line(app, room.saturating_sub(1)).map(|content| cut_activity(content, room));
+    (content, None)
+}
+
+/// `content` cut to `width` cells with an ellipsis in the style it follows.
+/// The shimmer styles each grapheme on its own, so the cut is over the whole
+/// line rather than within a span.
+fn cut_activity(content: Line<'static>, width: usize) -> Line<'static> {
+    if content.width() <= width {
+        return content;
+    }
+    let mut spans = Vec::new();
+    let mut left = width.saturating_sub(1);
+    let mut style = Style::new();
+    'cut: for span in &content.spans {
+        for grapheme in span.content.graphemes(true) {
+            if grapheme.width() > left {
+                break 'cut;
+            }
+            left -= grapheme.width();
+            style = span.style;
+            spans.push(Span::styled(grapheme.to_owned(), style));
+        }
+    }
+    if width > 0 {
+        spans.push(Span::styled("…", style));
+    }
+    Line::from(spans)
+}
+
+/// The activity on a screen too short for the box's top edge, on the draft's
+/// one row `area`, whose text or placeholder takes `used` cells: at the
+/// row's right end, two cells after the text, while its word fits there. An
+/// empty draft's placeholder gives it the row when it does not; a typed
+/// draft never does.
+fn render_edgeless_activity(app: &State, area: Rect, used: usize, buf: &mut Buffer) {
+    let width = usize::from(area.width);
+    let free = width.saturating_sub(used + 2);
+    let Some(content) = activity_line(app, free) else {
+        return;
+    };
+    let cells = content.width();
+    if cells <= free {
+        let x = area.right() - cells as u16;
+        line(buf, Rect::new(x, area.y, cells as u16, 1), content);
+    } else if app.draft.is_empty()
+        && let Some(content) = activity_line(app, width)
+    {
+        line(buf, area, Line::raw(" ".repeat(width)));
+        line(buf, area, cut_activity(content, width));
     }
 }
 
 /// Fewest cells of a phase worth drawing cut; a shorter cut names nothing.
 const PHASE_MIN: usize = 8;
 
-/// The activity, `width` cells at most: while a turn or a compaction runs,
-/// its shimmering word, the phase, and the time, `Thinking…  Reading
+/// The activity in `width` cells: while a turn or a compaction runs, its
+/// shimmering word, the phase, and the time, `Blooming…  reading
 /// transcript.rs · 12s`; once it has ended, how, until the next prompt,
 /// `✓ Completed  1s`. The phase, which the runtime writes, is put on one
 /// line without escapes, and gives way first, cut and then whole, then the
-/// time; the word stays.
+/// time; the word stays, wider than `width` or not.
 fn activity_line(app: &State, width: usize) -> Option<Line<'static>> {
     if let Some(sample) = app.activity {
         let elapsed = app.now.saturating_sub(sample.started);
@@ -2786,6 +2965,7 @@ fn render_crew(app: &State, area: Rect, buf: &mut Buffer) {
     let lines = crate::crew::lines(
         &app.crew,
         usize::from(area.width),
+        usize::from(area.height),
         app.now,
         elapsed,
         task_look(app),
@@ -2802,9 +2982,13 @@ fn render_crew(app: &State, area: Rect, buf: &mut Buffer) {
 /// open, its rows out of view, `+N above · +M below`, at any width they
 /// fit, so the list never leaves a task out without a word. The row gives
 /// way to either as it gives way to its own parts.
+///
+/// Under it, in the rest of `region`, several running tasks take a row each
+/// ([`tasks::running_rows`]). With one, or without room for any row, the
+/// newest is named on the row itself, and with none, the last failure.
 fn render_standing(
     app: &State,
-    columns: u16,
+    region: Rect,
     area: Rect,
     buf: &mut Buffer,
     (above, below): (usize, usize),
@@ -2813,7 +2997,7 @@ fn render_standing(
         return;
     }
     let tail = if app.focus == Focus::Composer {
-        (columns >= HINT_MIN_COLUMNS).then(|| copy::TASKS_KEY.to_owned())
+        (region.width >= HINT_MIN_COLUMNS).then(|| copy::TASKS_KEY.to_owned())
     } else {
         let mut counts = Vec::new();
         if above > 0 {
@@ -2824,22 +3008,37 @@ fn render_standing(
         }
         (!counts.is_empty()).then(|| counts.join(copy::STATUS_SEP))
     };
-    // Bake: while the tray is open, the counts are enough; naming the
-    // newest running task there would repeat or rival what the tray shows.
-    let newest = match app.focus {
-        Focus::Composer => app.newest_running(),
-        Focus::Tasks | Focus::Inspect | Focus::Shell | Focus::Crew => None,
+    // Bake: while the tray is open, the counts are enough; naming a task
+    // there would repeat or rival what the tray shows.
+    let running = app.running_tasks();
+    let rows = tasks::running_rows(
+        &running,
+        usize::from(region.height - 1),
+        app.task_clock(),
+        usize::from(region.width),
+        task_look(app),
+    );
+    let named = (app.focus == Focus::Composer && rows.is_empty())
+        .then(|| running.first().copied().or_else(|| app.last_failed()))
+        .flatten();
+    let hidden = if rows.is_empty() {
+        0
+    } else {
+        running.len() - rows.len()
     };
     let (left, right) = tasks::standing(
         &app.tasks(),
-        newest,
-        app.jobs_at,
-        app.now,
+        named,
+        hidden,
+        app.task_clock(),
         usize::from(area.width),
         task_look(app),
         app.live,
         tail.as_deref(),
     );
+    for (y, row) in (region.y + 1..).zip(rows) {
+        line(buf, Rect::new(region.x, y, region.width, 1), row);
+    }
     line(buf, area, left);
     let cells = right.width();
     if cells > 0 && cells <= usize::from(area.width) {
@@ -2911,23 +3110,11 @@ fn images_on(
     placed
 }
 
-/// The transcript viewport, the activity under its newest line, and its
-/// scroll indicator.
-///
-/// Bake: the activity ([`activity_line`]) is drawn by the renderer, not the
-/// transcript: the viewport is [`indicator_rows`] shorter, and the
-/// indicator sits one blank row under the last line drawn, at the rail's
-/// column, so it moves down with the output and sits under a short
-/// transcript's content rather than at the controls. While the reader has
-/// scrolled up, a running turn's activity pins to the body's bottom row
-/// with the blank above it, and a finished turn's ending leaves with the
-/// newest line. It is never transcript text: selection and copy see only
-/// the viewport's lines, whose rows do not move when it changes.
+/// The transcript viewport and its scroll indicator.
 ///
 /// The scroll indicator takes the gap row just under the body, so it reads
-/// with the box rather than over the text, and under a pinned activity
-/// rather than beside it. The planner grants the gap before any viewport
-/// row, so a viewport always has one under it.
+/// with the box rather than over the text. The planner grants the gap before
+/// any viewport row, so a viewport always has one under it.
 fn render_transcript(
     app: &mut State,
     area: Rect,
@@ -2935,8 +3122,7 @@ fn render_transcript(
     buf: &mut Buffer,
     published: Option<usize>,
 ) {
-    let indicator = indicator_rows(app, area.height);
-    let rows = area.height - indicator;
+    let rows = area.height;
     let hint = (gap.height > 0).then_some(gap);
     // The last column is the scrollbar's, whether or not it is drawn, so
     // the text never reflows when the history outgrows the viewport.
@@ -2954,19 +3140,6 @@ fn render_transcript(
             mermaid: app.mermaid,
         },
     );
-    // Bake: a finished turn's ending belongs to the newest line alone. Read
-    // back from there, it leaves with that line and the viewport draws on
-    // into its rows, growing at its foot so the rows above stay put; the
-    // transcript keeps the shorter height, so its scrolling counts the
-    // ending's rows and steps back down through them. A running turn or
-    // compaction stays pinned instead.
-    let given = if app.activity.is_none() && !view.following() {
-        indicator
-    } else {
-        0
-    };
-    let indicator = indicator - given;
-    let rows = rows + given;
     let range = app.selecting.range();
     let inline_follow = published.is_some() && view.following();
     let screen: Vec<_> = view
@@ -2974,14 +3147,12 @@ fn render_transcript(
         .into_iter()
         .filter(|(at, _)| !inline_follow || at.row >= published.unwrap_or(0))
         .collect();
-    // Inline, live rows sit against the controls; with none, the activity
-    // sits under the scrollback's last row at the region's top.
-    let offset = if inline_follow && !(screen.is_empty() && indicator > 0) {
+    // Inline, live rows sit against the controls.
+    let offset = if inline_follow {
         rows.saturating_sub(screen.len() as u16)
     } else {
         0
     };
-    let drawn = screen.len() as u16;
     app.svg_images = if published.is_none() {
         images_on(view, &screen, area.x, area.y + offset)
     } else {
@@ -3010,20 +3181,17 @@ fn render_transcript(
         rows: rows - offset,
     })
     .filter(|area| area.rows > 0);
-    // The track runs the body's whole height, beside the activity too, so
-    // it holds still as the activity comes and goes.
-    let track = area.height;
     let thumb = (bar && !inline_follow)
-        .then(|| view.thumb(usize::from(track)))
+        .then(|| view.thumb(usize::from(rows)))
         .flatten();
     app.track = thumb.map(|_| ScrollTrack {
         column: area.x + width,
         top: area.y,
-        rows: track,
+        rows,
     });
     if let Some(thumb) = thumb {
         let (glyphs, styles) = scrollbar_look(app.tones, classic, app.dragging);
-        for i in 0..usize::from(track) {
+        for i in 0..usize::from(rows) {
             let on = (thumb.start..thumb.start + thumb.len).contains(&i);
             let (glyph, style) = if on {
                 (glyphs.0, styles.0)
@@ -3033,16 +3201,6 @@ fn render_transcript(
             buf[(area.x + width, area.y + i as u16)]
                 .set_symbol(glyph)
                 .set_style(style);
-        }
-    }
-    if indicator > 0 {
-        // One blank row under the last line drawn, then the activity; a
-        // full viewport, followed or read, puts it on the body's last row.
-        let y = area.y + (offset + drawn).min(rows) + indicator - 1;
-        let x = area.x + (transcript::RAIL as u16).min(width);
-        let cells = width.saturating_sub(2 * transcript::RAIL as u16);
-        if let Some(content) = activity_line(app, usize::from(cells)) {
-            line(buf, Rect::new(x, y, cells, 1), content);
         }
     }
     if let Some(row) = hint {
@@ -3342,6 +3500,11 @@ mod tests {
         row.trim_end_matches(['│', '┃', '|', '#', ' '])
     }
 
+    /// What the composer's top edge says, its rule and corners left out.
+    fn on_edge(row: &str) -> &str {
+        row.trim_matches(['╭', '╮', '─', ' '])
+    }
+
     /// Draws `app` as the inline writer does with `published` rows already
     /// in scrollback.
     fn draw_inline_published(
@@ -3523,13 +3686,12 @@ mod tests {
             current.contains("▸ current-model  Current  faux"),
             "{rows:#?}"
         );
+        assert!(rows.iter().any(|r| r.contains("^S save as default")));
         assert!(
             rows.iter()
-                .any(|r| r.contains("Ctrl+S to set as default") && r.contains("1/2"))
+                .any(|r| r.contains("╭─ Model ─") && r.ends_with("─ 1/2 ─╮  "))
         );
         assert!(rows.iter().any(|r| r.contains("> Type to filter")));
-        // The sheet is framed and dim-bounded at SHEET_WIDTH or less.
-        assert!(rows.iter().any(|r| r.contains('╭') && r.contains('╮')));
         key(&mut app, Key::Down);
         let (rows, _) = draw(&mut app, 80, 24);
         assert!(rows[row_index(&rows, "current-model")].contains("  current-model  Current  faux"));
@@ -3820,8 +3982,9 @@ mod tests {
                         }
                         // However narrow, the armed sheet says how to cancel.
                         assert!(
-                            rows.iter()
-                                .any(|r| r.contains('│') && r.contains("Esc") && !r.contains('❯')),
+                            rows.iter().any(|r| r.contains(['│', '╰'])
+                                && r.contains("Esc")
+                                && !r.contains('❯')),
                             "{w}x{h}: {screen}"
                         );
                         seen.push(selected);
@@ -3938,11 +4101,11 @@ mod tests {
                     .map(|row| row.split('│').nth(1).unwrap_or("").trim().to_owned())
                     .collect();
                 let top = app.dialog.as_ref().expect("dialog").top;
-                // Inside the frame: the title, the body, then the keys.
+                // Inside the frame there is only the body, under the title's
+                // row where the edge has no room for it.
                 for (i, row) in inside
                     .iter()
-                    .skip(1)
-                    .take(inside.len().saturating_sub(2))
+                    .filter(|row| *row != "Session info")
                     .enumerate()
                 {
                     seen.insert(top + i, row.clone());
@@ -4011,9 +4174,12 @@ mod tests {
             // gap row under the transcript is right above it.
             assert_eq!(rows[prompt - 2].trim(), "", "{rows:#?}");
             assert!(
-                rows[last - 1].starts_with("  Sample tasks  2 running · 1 failed"),
+                rows[last - 3].starts_with("  Sample tasks  2 running · 1 failed"),
                 "{rows:#?}"
             );
+            // Two run, so each takes a row under the counts.
+            assert!(rows[last - 2].starts_with("  ● bash-2 "), "{rows:#?}");
+            assert!(rows[last - 1].starts_with("  ● Explore auth "), "{rows:#?}");
             assert_eq!(rows[last].trim_end(), "  ◆ no model", "{rows:#?}");
         }
     }
@@ -4029,7 +4195,9 @@ mod tests {
         assert_eq!(rows[prompt + 1], format!("╰{}╯", "─".repeat(38)));
         // The tasks row and the status line under it align with the box's
         // contents.
-        assert_eq!(rows[prompt + 3], format!("  ◆ no model{}", " ".repeat(28)));
+        assert_eq!(rows[prompt + 3], "  ● bash-2        bun run dev   1m 12s  ");
+        assert!(rows[prompt + 4].starts_with("  ● Explore auth  faux/faux-2 "));
+        assert_eq!(rows[prompt + 5], format!("  ◆ no model{}", " ".repeat(28)));
         // Narrow, the standing row switches from words to marks rather than
         // dropping the label or counts.
         assert_eq!(
@@ -4219,7 +4387,7 @@ mod tests {
         app
     }
 
-    /// The activity row's cell styles at `now`.
+    /// The activity word's cell styles at `now`.
     fn header_styles(app: &mut State, tones: Tones, now: Duration) -> Vec<Style> {
         app.tones = tones;
         app.now = now;
@@ -4228,7 +4396,7 @@ mod tests {
         let (rows, _) = draw(app, 80, 24);
         let y = row_index(&rows, "Kneading…") as u16;
         let buffer = terminal.backend().buffer();
-        (2..11).map(|x| buffer[(x, y)].style()).collect()
+        (3..12).map(|x| buffer[(x, y)].style()).collect()
     }
 
     #[test]
@@ -4237,13 +4405,16 @@ mod tests {
         app.now = Duration::from_millis(6_500);
         let (rows, _) = draw(&mut app, 80, 24);
         let header = row_index(&rows, "Kneading…");
-        // Bake: the activity sits at the rail's column one blank row under
-        // the transcript's newest line, alone on its row; the gap row under
-        // it is right above the box.
-        assert_eq!(text(&rows[header]), "  Kneading…  writing · 5s");
+        // Bake: the activity is on the box's top edge, at its left; the gap
+        // row is all there is between the edge and the transcript's newest
+        // line.
+        assert_eq!(
+            rows[header],
+            format!("╭─ Kneading…  writing · 5s {}╮", "─".repeat(52))
+        );
         assert_eq!(text(&rows[header - 1]), "");
         assert!(rows[header - 2].contains("rejects it before splitting."));
-        assert_eq!(row_index(&rows, "❯") - 3, header);
+        assert_eq!(row_index(&rows, "❯") - 1, header);
         assert!(
             rows.iter()
                 .any(|r| r.starts_with('╰') && r.contains(" Esc interrupts "))
@@ -4253,12 +4424,15 @@ mod tests {
         assert!(!rows.iter().any(|r| r.chars().any(braille)));
         // Narrow, the phase gives way, then the time; the word stays.
         for (width, shown) in [
-            (30, "  Kneading…  writing · 5s"),
-            (20, "  Kneading…  5s"),
-            (14, "  Kneading…"),
+            (30, "╭─ Kneading…  writing · 5s ──╮"),
+            (20, "╭─ Kneading…  5s ──╮"),
+            (18, "╭─ Kneading… ────╮"),
+            (14, "╭─ Kneading… ╮"),
+            (13, "╭─ Kneadin… ╮"),
+            (11, "─ Kneadi… ─"),
         ] {
             let (rows, _) = draw(&mut app, width, 12);
-            assert_eq!(text(&rows[row_index(&rows, "Kneading…")]), shown);
+            assert_eq!(rows[row_index(&rows, "Knead")], shown);
         }
     }
 
@@ -4313,7 +4487,7 @@ mod tests {
             [
                 "  Tasks  2 running · 1 failed · 2 done",
                 "  Agents 3",
-                "  ● Explore auth     faux/faux-2                                       working",
+                "  ● Explore auth     faux/faux-2                                       running",
                 "▸ ✗ Run the tests    The request failed.                                failed",
                 "  ✓ Review the diff  The change reads well.                               done",
                 "  Shells 2 · they stop when Bake exits",
@@ -4337,7 +4511,7 @@ mod tests {
                 vec![
                     "  Sample tasks  2 running · 1 failed · 2 done",
                     "  Agents 3 · samples, nothing runs",
-                    "▸ ● Explore auth     faux/faux-2                                                           working",
+                    "▸ ● Explore auth     faux/faux-2                                                           running",
                     "  ✗ Run the tests    The request failed.                                                    failed",
                     "  ✓ Review the diff  The change reads well.                                                   done",
                     "  Shells 2",
@@ -4352,7 +4526,7 @@ mod tests {
                 vec![
                     "  Sample tasks  2 running · 1 failed · 2 done",
                     "  Agents 3 · samples, nothing runs",
-                    "▸ ● Explore auth     faux/faux-2                   working",
+                    "▸ ● Explore auth     faux/faux-2                   running",
                     "  ✗ Run the tests    The request failed.            failed",
                     "  ✓ Review the diff  The change reads well.           done",
                     "  Shells 2",
@@ -4500,7 +4674,7 @@ mod tests {
         }
     }
 
-    // Bake: a live compaction names itself on the activity row with the phase the
+    // Bake: a live compaction names itself on the box's edge with the phase the
     // runtime reports, and `/compact` ends as `Compacted`.
     #[test]
     fn a_live_compaction_shows_its_phase_and_ends_as_compacted() {
@@ -4524,7 +4698,8 @@ mod tests {
         let (rows, _) = draw(&mut app, 80, 24);
         let y = row_index(&rows, "Compacting history…");
         assert!(
-            rows[y].starts_with("  Compacting history…  reading 182.3k tokens from the cache · 7s"),
+            rows[y]
+                .starts_with("╭─ Compacting history…  reading 182.3k tokens from the cache · 7s"),
             "{rows:#?}"
         );
         assert!(
@@ -4538,7 +4713,8 @@ mod tests {
         );
         let (rows, _) = draw(&mut app, 80, 24);
         assert!(
-            rows.iter().any(|row| row.starts_with("  ✓ Compacted  7s")),
+            rows.iter()
+                .any(|row| row.starts_with("╭─ ✓ Compacted  7s ─")),
             "{rows:#?}"
         );
     }
@@ -4554,12 +4730,12 @@ mod tests {
         terminal.draw(|f| render(&mut app, f)).unwrap();
         let (rows, _) = draw(&mut app, 80, 24);
         let y = row_index(&rows, "Compacting history…");
-        assert!(rows[y].starts_with("  Compacting history…  summarizing · 5s"));
+        assert!(rows[y].starts_with("╭─ Compacting history…  summarizing · 5s ─"));
         let rest = Tones::TrueColor.style(Hue::Compacting, 0.0);
         // Far from the band, the first letter rests in the compacting blue.
         app.now = Duration::from_secs(5) + activity::BEAT * 20;
         terminal.draw(|f| render(&mut app, f)).unwrap();
-        let cell = &terminal.backend().buffer()[(2, y as u16)];
+        let cell = &terminal.backend().buffer()[(3, y as u16)];
         assert_eq!((cell.symbol(), cell.style().fg), ("C", rest.fg));
     }
 
@@ -4586,8 +4762,9 @@ mod tests {
     // Bake: at every size from nothing to 160 columns, with the activity
     // running or ended, reading or following, and the composer or any of
     // the tray's scopes holding the keyboard, a frame draws without
-    // panicking, inline or not, keeps every row within the width, and, when
-    // the status line has its row, puts it last.
+    // panicking, inline or not, keeps every row within the width, says what
+    // runs or how it ended on any row there is, and, when the status line
+    // has its row, puts it last.
     #[test]
     fn every_size_draws_the_activity_the_status_and_the_tray() {
         let scopes: [fn(&mut State); 4] = [
@@ -4630,6 +4807,10 @@ mod tests {
                                 "{case}"
                             );
                             assert!(!rows.iter().any(|r| r.contains('\u{1b}')), "{case}");
+                            if width >= 20 && height > 0 {
+                                let word = if ended { "Interrupted" } else { "Thinking…" };
+                                assert!(rows.iter().any(|r| r.contains(word)), "{case}: {rows:#?}");
+                            }
                             let plan = layout::plan(height, needs(&app, width, height));
                             if plan.status > 0 && width >= 40 {
                                 let status = &rows[rows.len() - usize::from(plan.status)];
@@ -4643,11 +4824,11 @@ mod tests {
         }
     }
 
-    // Bake: how the last turn ended stays one blank row under the
-    // transcript's newest line, dim behind the transcript's own mark for an
-    // ending alike, until the next turn replaces it.
+    // Bake: how the last turn ended stays on the box's top edge, dim behind
+    // the transcript's own mark for an ending alike, until the next turn
+    // replaces it.
     #[test]
-    fn the_transcript_holds_how_the_last_turn_ended() {
+    fn the_edge_holds_how_the_last_turn_ended() {
         let mut app = State::default();
         update(&mut app, Msg::Tick(Duration::from_secs(1)));
         ctrl_t(&mut app);
@@ -4655,9 +4836,11 @@ mod tests {
         key(&mut app, Key::Esc);
         let (rows, _) = draw(&mut app, 80, 24);
         let header = row_index(&rows, "Interrupted");
-        assert_eq!(text(&rows[header]), "  ⊘ Interrupted  3s");
-        assert_eq!(text(&rows[header - 1]), "");
-        assert_eq!(row_index(&rows, "❯") - 3, header);
+        assert_eq!(
+            rows[header],
+            format!("╭─ ⊘ Interrupted  3s {}╮", "─".repeat(58))
+        );
+        assert_eq!(row_index(&rows, "❯") - 1, header);
         // The next turn replaces it; a completed one reads as such.
         ctrl_t(&mut app);
         update(&mut app, Msg::Tick(Duration::from_secs(9)));
@@ -4665,8 +4848,8 @@ mod tests {
         ctrl_t(&mut app);
         let (rows, _) = draw(&mut app, 80, 24);
         assert_eq!(
-            text(&rows[row_index(&rows, "Completed")]),
-            "  ✓ Completed  5s"
+            on_edge(&rows[row_index(&rows, "Completed")]),
+            "✓ Completed  5s"
         );
         assert!(!rows.iter().any(|r| r.contains("Interrupted")));
         // The mark keeps its colour, the words are dim, and under NO_COLOR
@@ -4680,19 +4863,19 @@ mod tests {
             terminal.draw(|f| render(&mut app, f)).unwrap();
             let y = row_index(&rows, "Completed") as u16;
             let buffer = terminal.backend().buffer();
-            assert_eq!(buffer[(2, y)].style().fg, colour);
-            assert!(!buffer[(2, y)].style().add_modifier.contains(Modifier::DIM));
-            assert!(buffer[(4, y)].style().add_modifier.contains(Modifier::DIM));
+            assert_eq!(buffer[(3, y)].style().fg, colour);
+            assert!(!buffer[(3, y)].style().add_modifier.contains(Modifier::DIM));
+            assert!(buffer[(5, y)].style().add_modifier.contains(Modifier::DIM));
         }
         // Narrow, the time gives way before the outcome.
         let (rows, _) = draw(&mut app, 18, 12);
-        assert_eq!(text(&rows[row_index(&rows, "Completed")]), "  ✓ Completed");
+        assert_eq!(rows[row_index(&rows, "Completed")], "╭─ ✓ Completed ──╮");
         // The classic frame draws the transcript's ASCII mark.
         app.frame = FrameStyle::Classic;
         let (rows, _) = draw(&mut app, 80, 24);
         assert_eq!(
-            text(&rows[row_index(&rows, "Completed")]),
-            "  + Completed  5s"
+            rows[row_index(&rows, "Completed")],
+            format!("+- + Completed  5s {}+", "-".repeat(60))
         );
     }
 
@@ -4714,48 +4897,156 @@ mod tests {
         app
     }
 
-    // Bake: while a turn runs, its activity sits one blank row under the
-    // transcript's newest line, at the rail's column: under a short
-    // transcript's content rather than down at the box, and moving down as
-    // output arrives until the viewport is full, where it holds the body's
-    // last row.
+    // Bake: the activity takes no row from the transcript: a turn starting,
+    // reporting, and ending changes the box's top edge and nothing above it.
     #[test]
-    fn the_activity_sits_under_the_newest_line_and_moves_down_with_it() {
-        let mut app = running(2, "Reading transcript.rs");
-        let (rows, _) = draw(&mut app, 80, 24);
-        let newest = row_index(&rows, "answer line 2");
-        assert_eq!(text(&rows[newest + 1]), "");
+    fn the_activity_takes_no_row_from_the_transcript() {
+        for count in [2, 40] {
+            let mut app = running(count, "reading transcript.rs");
+            let (rows, _) = draw(&mut app, 80, 24);
+            let edge = row_index(&rows, "❯") - 1;
+            assert_eq!(
+                on_edge(&rows[edge]),
+                "Thinking…  reading transcript.rs · 12s"
+            );
+            // The newest line of a full viewport is right above the gap row.
+            if count == 40 {
+                assert!(rows[edge - 2].contains("answer line 40"), "{rows:#?}");
+            }
+            let turn = app.activity.take();
+            let (idle, _) = draw(&mut app, 80, 24);
+            assert_eq!(idle[edge], format!("╭{}╮", "─".repeat(78)));
+            assert_eq!(idle[..edge], rows[..edge]);
+            for (outcome, kind, ending) in [
+                (
+                    Outcome::Completed,
+                    ActivityKind::Turn,
+                    "✓ Completed  1m 05s",
+                ),
+                (
+                    Outcome::Interrupted,
+                    ActivityKind::Turn,
+                    "⊘ Interrupted  1m 05s",
+                ),
+                (Outcome::Failed, ActivityKind::Turn, "✗ Failed  1m 05s"),
+                (
+                    Outcome::Completed,
+                    ActivityKind::Compaction,
+                    "✓ Compacted  1m 05s",
+                ),
+            ] {
+                app.summary = Some(crate::state::TurnSummary {
+                    outcome,
+                    elapsed: Duration::from_secs(65),
+                    kind,
+                });
+                let (ended, _) = draw(&mut app, 80, 24);
+                assert_eq!(on_edge(&ended[edge]), ending);
+                assert_eq!(ended[..edge], rows[..edge]);
+            }
+            app.activity = turn;
+        }
+    }
+
+    // Bake: the activity and the count of the draft's rows hidden above share
+    // the top edge. Narrowing, the phase is cut and dropped, then the time
+    // goes, then the count, and the word stays.
+    #[test]
+    fn the_activity_shares_the_edge_with_the_hidden_row_count() {
+        let mut app = running(2, "running cargo test");
+        app.draft.paste(&["x"; 7].join("\n"));
+        let mut edges = |frame, widths: &[u16]| -> Vec<String> {
+            app.frame = frame;
+            widths
+                .iter()
+                .map(|&width| {
+                    let (rows, _) = draw(&mut app, width, 24);
+                    rows[row_index(&rows, "Think")].clone()
+                })
+                .collect()
+        };
         assert_eq!(
-            text(&rows[newest + 2]),
-            "  Thinking…  Reading transcript.rs · 12s"
+            edges(FrameStyle::Round, &[62, 50, 40, 32, 28, 24, 16, 12, 11]),
+            [
+                "╭─ Thinking…  running cargo test · 12s ─────────── +2 above ─╮",
+                "╭─ Thinking…  running cargo … · 12s ── +2 above ─╮",
+                "╭─ Thinking…  12s ────────── +2 above ─╮",
+                "╭─ Thinking…  12s ── +2 above ─╮",
+                "╭─ Thinking… ─── +2 above ─╮",
+                "╭─ Thinking…  12s ─────╮",
+                "╭─ Thinking… ──╮",
+                "╭─ Thinki… ╮",
+                "─ Thinki… ─",
+            ]
         );
-        // Nothing else down to the box.
-        let top = row_index(&rows, "❯") - 1;
-        assert!(rows[newest + 3..top].iter().all(|r| text(r).is_empty()));
-        // Output arrives: it moves down with the newest line.
-        app.transcript
-            .set_live(vec![transcript::Row::Answer("streaming words".into())]);
-        let (rows, _) = draw(&mut app, 80, 24);
-        let newest = row_index(&rows, "streaming words");
-        assert_eq!(row_index(&rows, "Thinking…"), newest + 2);
-        // A full viewport keeps it on the body's last row, the gap row and
-        // the box under it.
-        let mut app = running(40, "Running cargo test");
-        let (rows, _) = draw(&mut app, 80, 24);
-        let at = row_index(&rows, "Thinking…");
-        assert_eq!(at, row_index(&rows, "❯") - 3);
-        assert!(rows[at - 2].contains("answer line 40"), "{rows:#?}");
-        // The ending replaces it in its place, until the next prompt.
-        let mut app = running(2, "Reading transcript.rs");
-        app.activity = None;
-        app.summary = Some(crate::state::TurnSummary {
-            outcome: Outcome::Failed,
-            elapsed: Duration::from_secs(4),
-            kind: ActivityKind::Turn,
-        });
-        let (rows, _) = draw(&mut app, 80, 24);
-        let newest = row_index(&rows, "answer line 2");
-        assert_eq!(text(&rows[newest + 2]), "  ✗ Failed  4s");
+        assert_eq!(
+            edges(FrameStyle::Classic, &[50]),
+            ["+- Thinking…  running cargo … · 12s -- +2 above -+"]
+        );
+    }
+
+    // Bake: with no row for the box's top edge, the activity takes what the
+    // draft's one row leaves at its end, or an empty draft's placeholder's
+    // place; a typed draft that needs the row keeps it.
+    #[test]
+    fn a_terminal_without_the_top_edge_still_shows_the_activity() {
+        let mut app = running(2, "running cargo test");
+        let (rows, _) = draw(&mut app, 100, 1);
+        assert!(rows[0].starts_with("  ❯ Enter steers"), "{rows:#?}");
+        assert!(
+            rows[0]
+                .trim_end()
+                .ends_with("Thinking…  running cargo test · 12s"),
+            "{rows:#?}"
+        );
+        let (rows, _) = draw(&mut app, 40, 1);
+        assert_eq!(rows[0].trim_end(), "  ❯ Thinking…  running cargo te… · 12s");
+        // Two rows are enough for the edge.
+        let (rows, _) = draw(&mut app, 40, 2);
+        assert!(rows[0].starts_with("── Thinking…  running"), "{rows:#?}");
+        app.draft.type_text("fix the parser");
+        let (rows, cursor) = draw(&mut app, 40, 1);
+        assert_eq!(rows[0].trim_end(), "  ❯ fix the parser      Thinking…  12s");
+        assert_eq!(cursor.x, TEXT_X + 14);
+        app.draft.type_text(" and its tests");
+        let (rows, _) = draw(&mut app, 40, 1);
+        assert_eq!(rows[0].trim_end(), "  ❯ fix the parser and its tests");
+        // An approval that leaves only the draft's row keeps it in sight.
+        let mut app = asking("why", "line");
+        app.activity = running(0, "").activity;
+        app.now = Duration::from_secs(13);
+        for height in [4, 6, 8, 24] {
+            let (rows, _) = draw(&mut app, 80, height);
+            assert!(rows.iter().any(|r| r.contains("Thinking…")), "{rows:#?}");
+        }
+    }
+
+    // Bake: the edge keeps the activity's own styles: the word in its colour
+    // at each level, bold alone under NO_COLOR, and the rest dim as the rule.
+    #[test]
+    fn the_edge_draws_the_activity_in_its_own_styles() {
+        for (tones, colour) in [
+            (Tones::TrueColor, Color::Rgb(0xf9, 0x73, 0x16)),
+            (Tones::Ansi, Color::Yellow),
+            (Tones::None, Color::Reset),
+        ] {
+            let mut app = running(2, "running cargo test");
+            app.tones = tones;
+            // Between sweeps, the word rests.
+            app.now = Duration::from_secs(1) + activity::BEAT * 20;
+            let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+            terminal.draw(|f| render(&mut app, f)).unwrap();
+            let y = row_index(&screen(&terminal), "Thinking…") as u16;
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(3, y)].fg, colour, "{tones:?}");
+            assert_eq!(
+                buffer[(3, y)].modifier.contains(Modifier::BOLD),
+                tones == Tones::None
+            );
+            for x in [1, 14, 60] {
+                assert!(buffer[(x, y)].modifier.contains(Modifier::DIM), "{x}");
+            }
+        }
     }
 
     // Bake: the runtime's phase is drawn on one row without its escapes and
@@ -4773,17 +5064,17 @@ mod tests {
             let row = &rows[row_index(&rows, "Thinking…")];
             assert!(!row.contains('\u{1b}') && !row.contains('\u{7}'), "{row:?}");
             assert!(row.width() <= usize::from(width));
-            seen.push(text(row).to_owned());
+            seen.push(on_edge(row).to_owned());
         }
         assert_eq!(
             seen,
             [
-                "  Thinking…  Reading crates/bake-tui-view/src/transcript.rs now · 12s",
-                "  Thinking…  Reading crates/bake-tui-view/src/tran… · 12s",
-                "  Thinking…  Reading crates/ba… · 12s",
-                "  Thinking…  Reading… · 12s",
-                "  Thinking…  12s",
-                "  Thinking…",
+                "Thinking…  Reading crates/bake-tui-view/src/transcript.rs now · 12s",
+                "Thinking…  Reading crates/bake-tui-view/src/tra… · 12s",
+                "Thinking…  Reading crates/b… · 12s",
+                "Thinking…  12s",
+                "Thinking…  12s",
+                "Thinking…",
             ]
         );
         // NO_COLOR keeps the words and the time; the colours go.
@@ -4794,29 +5085,25 @@ mod tests {
         assert!((0..80).all(|x| buffer[(x, y)].fg == Color::Reset));
     }
 
-    // Bake: reading history while a turn runs, the activity pins to the
-    // body's last row, a blank row above it, so the turn is never out of
-    // sight; the scroll pill keeps the gap row under it, so the two never
-    // share a row. Once the turn ends, its ending stays with the newest
-    // line, out of sight, and the body draws on into its rows. The rows
-    // above, and a selection on them, do not move as either comes and goes.
+    // Bake: reading history while a turn runs, the activity stays on the
+    // box's edge, and so does how the turn ended; the scroll pill keeps the
+    // gap row over it. The rows above, and a selection on them, do not move
+    // as the turn ends.
     #[test]
-    fn a_running_turn_stays_in_sight_while_reading_history() {
+    fn the_activity_stays_in_sight_while_reading_history() {
         let mut app = running(40, "Running cargo test");
         draw(&mut app, 80, 24);
         key(&mut app, Key::PageUp);
         let (rows, _) = draw(&mut app, 80, 24);
         let prompt = row_index(&rows, "❯");
         assert_eq!(
-            text(&rows[prompt - 3]),
-            "  Thinking…  Running cargo test · 12s"
+            on_edge(&rows[prompt - 1]),
+            "Thinking…  Running cargo test · 12s"
         );
-        assert_eq!(text(&rows[prompt - 4]), "");
         assert!(
             rows[prompt - 2].contains("lines below · Ctrl+End"),
             "{rows:#?}"
         );
-        assert!(!rows[prompt - 2].contains("Thinking"));
         assert!(!rows.iter().any(|r| r.contains("answer line 40")));
         // A selection held on the rows above while the turn ends.
         let (y, x) = find(&rows, "answer line");
@@ -4824,10 +5111,7 @@ mod tests {
         update(&mut app, mouse(MouseKind::Drag, x + 6, y + 2, 10));
         let marked = reversed(&mut app, 80, 24);
         assert!(marked.iter().any(|r| !r.is_empty()));
-        // The turn ends while reading: no ending is drawn over the history,
-        // the body takes the two rows back with the lines that follow, and
-        // the rows above and the selection on them stay where they were.
-        let above: Vec<String> = rows[..prompt - 4].to_vec();
+        let above: Vec<String> = rows[..prompt - 1].to_vec();
         app.activity = None;
         app.summary = Some(crate::state::TurnSummary {
             outcome: Outcome::Completed,
@@ -4835,17 +5119,10 @@ mod tests {
             kind: ActivityKind::Turn,
         });
         let (rows, _) = draw(&mut app, 80, 24);
-        assert!(!rows.iter().any(|r| r.contains("Completed")), "{rows:#?}");
-        assert_eq!(rows[..prompt - 4], above[..]);
-        assert!(
-            rows[prompt - 4..prompt - 2]
-                .iter()
-                .any(|r| r.contains("answer line")),
-            "{rows:#?}"
-        );
-        assert!(rows[prompt - 2].contains("lines below · Ctrl+End"));
+        assert_eq!(on_edge(&rows[prompt - 1]), "✓ Completed  12s");
+        assert_eq!(rows[..prompt - 1], above[..]);
         assert_eq!(reversed(&mut app, 80, 24), marked);
-        // The rows given back select as any others.
+        // The body's last rows select as any others.
         update(&mut app, mouse(MouseKind::Up, x + 6, y + 2, 20));
         let (y, x) = find(&rows[prompt - 4..], "answer line");
         let y = y + prompt as u16 - 4;
@@ -4858,12 +5135,10 @@ mod tests {
         );
     }
 
-    // Bake: a finished turn's ending belongs to the newest line alone:
-    // scrolling up a line at a time, the ending leaves first, then the blank
-    // row, then the line, and scrolling down brings them back in the same
-    // steps, so the ending is never drawn over older history.
+    // Bake: the pill counts the transcript's lines alone, one at a time, and
+    // the ending is on the edge at every step back and forth.
     #[test]
-    fn a_finished_turn_leaves_with_the_newest_line() {
+    fn a_finished_turn_stays_on_the_edge_as_the_newest_line_leaves() {
         let mut app = running(40, "Running cargo test");
         app.activity = None;
         app.summary = Some(crate::state::TurnSummary {
@@ -4873,26 +5148,15 @@ mod tests {
         });
         let (rows, _) = draw(&mut app, 80, 24);
         let prompt = row_index(&rows, "❯");
-        assert_eq!(text(&rows[prompt - 3]), "  ✓ Completed  12s");
-        assert_eq!(text(&rows[prompt - 4]), "");
-        assert!(rows[prompt - 5].contains("answer line 40"));
-        // Where the newest line is drawn after each step up, as a row above
-        // the box; `None` once it has left the view.
-        let mut steps = Vec::new();
+        assert!(rows[prompt - 3].contains("answer line 40"));
         let mut pills = Vec::new();
         for _ in 0..3 {
             app.transcript.scroll_up(1);
             let (rows, _) = draw(&mut app, 80, 24);
-            assert!(!rows.iter().any(|r| r.contains("Completed")));
+            assert_eq!(on_edge(&rows[prompt - 1]), "✓ Completed  12s");
+            assert!(!rows.iter().any(|r| r.contains("answer line 40")));
             pills.push(rows[prompt - 2].trim().to_owned());
-            steps.push(
-                rows.iter()
-                    .position(|r| r.contains("answer line 40"))
-                    .map(|at| prompt - at),
-            );
         }
-        assert_eq!(steps, [Some(4), Some(3), None]);
-        // The pill counts the ending's rows, one line at a time.
         assert_eq!(
             pills,
             [
@@ -4901,18 +5165,10 @@ mod tests {
                 "↓ 3 lines below · Ctrl+End",
             ]
         );
-        let mut back = Vec::new();
-        for _ in 0..3 {
-            app.transcript.scroll_down(1);
-            let (rows, _) = draw(&mut app, 80, 24);
-            back.push((
-                rows.iter()
-                    .position(|r| r.contains("answer line 40"))
-                    .map(|at| prompt - at),
-                rows.iter().any(|r| r.contains("Completed")),
-            ));
-        }
-        assert_eq!(back, [(Some(3), false), (Some(4), false), (Some(5), true)]);
+        app.transcript.scroll_down(3);
+        let (rows, _) = draw(&mut app, 80, 24);
+        assert!(rows[prompt - 3].contains("answer line 40"));
+        assert_eq!(on_edge(&rows[prompt - 1]), "✓ Completed  12s");
         assert!(app.transcript.following());
     }
 
@@ -4939,31 +5195,32 @@ mod tests {
         assert!(marked[usize::from(y)].is_empty());
     }
 
-    // Bake: inline, the activity is drawn in the held region: under the
-    // live rows, which sit against the controls, or, with none live, one
-    // blank row under the scrollback's last row at the region's top.
+    // Bake: inline, the activity is on the held region's box too, with live
+    // rows or none, and the region is as tall with it as without, so a turn
+    // starting or ending never scrolls the terminal.
     #[test]
-    fn inline_draws_the_activity_under_the_latest_output() {
+    fn inline_draws_the_activity_on_the_edge_and_keeps_its_height() {
         let mut app = running(3, "Running cargo test");
         let published = app.settled_rows();
+        let edge = "Thinking…  Running cargo test · 12s";
         let (rows, _) = draw_inline_published(&mut app, 80, 24, published);
-        assert_eq!(text(&rows[0]), "");
-        assert_eq!(text(&rows[1]), "  Thinking…  Running cargo test · 12s");
+        let prompt = row_index(&rows, "❯");
+        assert_eq!(on_edge(&rows[prompt - 1]), edge);
+        assert!(rows[..prompt - 1].iter().all(|r| text(r).is_empty()));
         app.transcript
             .set_live(vec![transcript::Row::Answer("live words".into())]);
         let (rows, _) = draw_inline_published(&mut app, 80, 24, published);
-        let live = row_index(&rows, "live words");
-        assert_eq!(row_index(&rows, "Thinking…"), live + 2);
-        assert_eq!(live + 4, row_index(&rows, "❯") - 1);
-        // The region grows by the activity's rows, so the live rows keep
-        // theirs.
-        let idle = running(3, "");
-        let mut idle = idle;
-        idle.activity = None;
-        assert_eq!(
-            inline_height(&app, 80, 24),
-            inline_height(&idle, 80, 24) + 2
-        );
+        assert_eq!(on_edge(&rows[prompt - 1]), edge);
+        assert_eq!(row_index(&rows, "live words"), prompt - 3);
+        for height in 1..40 {
+            let mut idle = running(3, "");
+            idle.activity = None;
+            assert_eq!(
+                inline_height(&app, 80, height),
+                inline_height(&idle, 80, height),
+                "{height}"
+            );
+        }
     }
 
     fn call_row(state: transcript::CallState, lines: usize) -> transcript::Row {
@@ -4983,25 +5240,24 @@ mod tests {
         update(app, Msg::Key(KeyInput::new(Key::Char('o'), Mods::CTRL)));
     }
 
-    // Bake: Ctrl+O works from the composer with the activity row in place.
-    // Following, the newest line and the activity stay at the foot; reading
-    // with the activity pinned, the row at the top stays and the activity
-    // keeps the body's last row. While the tasks list has the keyboard, it
-    // does nothing.
+    // Bake: Ctrl+O works from the composer while a turn runs. Following, the
+    // newest line stays at the foot; reading, the row at the top stays; the
+    // activity keeps the box's edge. While the tasks list has the keyboard,
+    // it does nothing.
     #[test]
-    fn ctrl_o_keeps_the_place_with_the_activity_row() {
+    fn ctrl_o_keeps_the_place_while_a_turn_runs() {
         use crate::transcript::Detail;
         let mut app = tasked(running(30, "running cargo test"));
         app.transcript.commit(vec![
             call_row(transcript::CallState::Done, 30),
             transcript::Row::Answer("after the call".into()),
         ]);
-        let activity = "  Thinking…  running cargo test · 12s";
+        let activity = "Thinking…  running cargo test · 12s";
         let (rows, _) = draw(&mut app, 80, 24);
         let prompt = row_index(&rows, "❯");
         let foot = |rows: &[String]| {
-            assert_eq!(text(&rows[prompt - 3]), activity, "{rows:#?}");
-            assert!(rows[prompt - 5].contains("after the call"), "{rows:#?}");
+            assert_eq!(on_edge(&rows[prompt - 1]), activity, "{rows:#?}");
+            assert!(rows[prompt - 3].contains("after the call"), "{rows:#?}");
         };
         foot(&rows);
         assert!(!rows.iter().any(|r| r.contains("output 27")));
@@ -5011,13 +5267,13 @@ mod tests {
         foot(&rows);
         assert!(rows.iter().any(|r| r.contains("output 27")), "{rows:#?}");
         assert!(app.transcript.following());
-        // Reading back, the activity pinned: the top row holds.
+        // Reading back, the top row holds.
         ctrl_o(&mut app);
         draw(&mut app, 80, 24);
         key(&mut app, Key::PageUp);
         key(&mut app, Key::PageUp);
         let (rows, _) = draw(&mut app, 80, 24);
-        assert_eq!(text(&rows[prompt - 3]), activity);
+        assert_eq!(on_edge(&rows[prompt - 1]), activity);
         let top = rows[0].clone();
         assert!(top.contains("answer line"), "{rows:#?}");
         for detail in [Detail::Full, Detail::Preview] {
@@ -5025,7 +5281,7 @@ mod tests {
             assert_eq!(app.transcript.detail(), detail);
             let (rows, _) = draw(&mut app, 80, 24);
             assert_eq!(rows[0], top);
-            assert_eq!(text(&rows[prompt - 3]), activity);
+            assert_eq!(on_edge(&rows[prompt - 1]), activity);
             assert!(!app.transcript.following());
         }
         // The tasks list holds the keyboard: Ctrl+O changes nothing.
@@ -5047,16 +5303,16 @@ mod tests {
         let mut seen = Vec::new();
         for width in [120, 60, 40, 30, 22] {
             let (rows, _) = draw(&mut app, width, 16);
-            seen.push(text(&rows[row_index(&rows, "Thinking…")]).to_owned());
+            seen.push(on_edge(&rows[row_index(&rows, "Thinking…")]).to_owned());
         }
         assert_eq!(
             seen,
             [
-                "  Thinking…  reading crates/bake-tui-view/src/transcript.rs +2 · 12s",
-                "  Thinking…  reading crates/bake-tui-view/src/t… +2 · 12s",
-                "  Thinking…  reading crates… +2 · 12s",
-                "  Thinking…  read… +2 · 12s",
-                "  Thinking…  12s",
+                "Thinking…  reading crates/bake-tui-view/src/transcript.rs +2 · 12s",
+                "Thinking…  reading crates/bake-tui-view/src/… +2 · 12s",
+                "Thinking…  reading crate… +2 · 12s",
+                "Thinking…  12s",
+                "Thinking…  12s",
             ]
         );
         // A `+` that is not a count is cut as any other text.
@@ -5126,8 +5382,8 @@ mod tests {
         app
     }
 
-    // Bake: the status line is the screen's last row, left-aligned with the
-    // rows above it, at every width, under an open tray, and while a turn
+    // Bake: the status line is the screen's last rows, aligned with the rows
+    // above it at both ends, at every width, under an open tray, and while a turn
     // runs; it gives way as `status::fit` ranks its fields and nothing in
     // it is cut mid-word but the location, from its start.
     #[test]
@@ -5146,18 +5402,25 @@ mod tests {
             let (rows, _) = draw(&mut app, width, 24);
             seen.push(last(&rows));
         }
+        // The location ends where the box's contents do, and follows the
+        // model once it cannot be drawn whole.
+        let wide = |gap: usize| {
+            format!(
+                "  ○ deepseek-v4-flash high{}~/projects/bake ⎇ main\n    ctx ~11% (15.2k/128k)",
+                " ".repeat(gap)
+            )
+        };
         assert_eq!(
             seen,
             [
-                "  ○ deepseek-v4-flash high  ⎇ main\n    ctx ~11% (15.2k/128k)",
-                "  ○ deepseek-v4-flash high  ~/projects/bake ⎇ main\n    ctx ~11% (15.2k/128k)",
-                "  ○ deepseek-v4-flash high  ~/projects/bake ⎇ main\n    ctx ~11% (15.2k/128k)",
-                "  ○ deepseek-v4-flash high  ~/projects/bake ⎇ main\n    ctx ~11% (15.2k/128k)",
+                "  ○ deepseek-v4-flash high  ⎇ main\n    ctx ~11% (15.2k/128k)".to_owned(),
+                wide(10),
+                wide(30),
+                wide(70),
             ]
         );
         let (idle, _) = draw(&mut app, 80, 24);
-        // A running turn changes only the dot; the activity is in the
-        // transcript.
+        // A running turn changes only the dot; the activity is on the box.
         app.now = Duration::from_secs(2);
         ctrl_t(&mut app);
         let (rows, _) = draw(&mut app, 80, 24);
@@ -5268,6 +5531,7 @@ mod tests {
             RuntimeUpdate::Status(SessionStatus {
                 model: Some("p/model".into()),
                 thinking: Some(level.into()),
+                access: Some(status::Access::Full),
                 context: Some(status::ContextUsage {
                     used: Some(percent * 1_000),
                     window: 100_000,
@@ -5361,6 +5625,17 @@ mod tests {
                         .add_modifier
                         .contains(Modifier::DIM)
                 ),
+            }
+        }
+        // The access in the palette's red without a sandbox, dim with one.
+        check(&mut app, "full access", 0, red);
+        for access in [status::Access::ReadOnly, status::Access::WorkspaceWrite] {
+            app.status.access = Some(access);
+            for tones in levels {
+                app.tones = tones;
+                let style = style_at(&status_cells(&mut app, 120), access.label(), 0);
+                assert_eq!(style.fg, None);
+                assert!(style.add_modifier.contains(Modifier::DIM));
             }
         }
         // No gauge is drawn.
@@ -6294,7 +6569,7 @@ mod tests {
     #[test]
     fn inline_keeps_fullscreen_composer_rows_and_absolute_mouse_geometry() {
         use ratatui_core::terminal::{TerminalOptions, Viewport};
-        // Bake: with and without the activity's rows in the region.
+        // Bake: with and without the activity on the box.
         for (width, active) in [1, 12, 40, 80]
             .into_iter()
             .flat_map(|w| [(w, false), (w, true)])
@@ -6372,7 +6647,8 @@ mod tests {
     fn inline_selection_copies_the_displayed_live_row_after_padding() {
         use ratatui_core::terminal::{TerminalOptions, Viewport};
         let mut app = State::default();
-        // Bake: the activity under the live row is not copied with it.
+        // Bake: the activity on the edge under the live row is not copied
+        // with it.
         app.activity = Some(Activity {
             kind: ActivityKind::Turn,
             word: "Thinking",
@@ -6497,11 +6773,21 @@ mod tests {
     /// The panel's rows, its frame included, with trailing blanks trimmed.
     fn panel_rows(app: &mut State, width: u16) -> Vec<String> {
         let (rows, _) = draw(app, width, 20);
-        let title = row_index(&rows, "bash wants to");
-        rows[title - 1..title + 11]
-            .iter()
-            .map(|row| row.trim_end().to_owned())
-            .collect()
+        sheet_lines(&rows)
+    }
+
+    /// The longest form of `keys`, as the round or the classic frame has it.
+    fn keys_text(keys: DialogKeys, classic: bool) -> String {
+        sheet_words(&keys.forms()[0], classic)
+    }
+
+    /// What waits for the keyboard says, and the one key it offers.
+    fn preparing() -> String {
+        format!(
+            "{} · {}",
+            copy::DIALOG_PREPARING,
+            keys_text(copy::DIALOG_WAITING_KEYS, false)
+        )
     }
 
     /// One framed row of the panel at `width` columns: two cells of
@@ -6512,13 +6798,26 @@ mod tests {
         format!("  {side} {text:<inner$} {side}")
     }
 
-    fn edge(width: usize, top: bool, classic: bool) -> String {
-        let (left, line, right) = match (classic, top) {
+    /// The panel's edge at `width` columns, holding `text` after its left
+    /// corner and, unless empty, `count` before its right one.
+    fn edge(width: usize, top: bool, classic: bool, text: &str, count: &str) -> String {
+        let (left, rule, right) = match (classic, top) {
             (true, _) => ("+", "-", "+"),
             (false, true) => ("╭", "─", "╮"),
             (false, false) => ("╰", "─", "╯"),
         };
-        format!("  {left}{}{right}", line.repeat(width - 6))
+        let text = if text.is_empty() {
+            String::new()
+        } else {
+            format!(" {text} ")
+        };
+        let count = if count.is_empty() {
+            String::new()
+        } else {
+            format!(" {count} ")
+        };
+        let fill = rule.repeat(width - 8 - text.width() - count.width());
+        format!("  {left}{rule}{text}{fill}{count}{rule}{right}")
     }
 
     // Bake: the approval panel says in words what the call wants, shows
@@ -6534,6 +6833,8 @@ mod tests {
                 "“The build cache lives outside the workspace.”"
             };
             let mark = if classic { "?" } else { "◆" };
+            // At 60 columns the call's id takes a row of its own.
+            let id = if width >= 80 { "  call_1" } else { "" };
             let hint = |label: &str, hint: &str| {
                 if hints {
                     format!("{label:<27}  {hint}")
@@ -6541,12 +6842,13 @@ mod tests {
                     label.to_owned()
                 }
             };
-            vec![
-                edge(width, true, classic),
-                boxed(
+            let mut rows = vec![
+                edge(
                     width,
-                    &format!("{mark} bash wants to run outside the sandbox  call_1"),
+                    true,
                     classic,
+                    &format!("{mark} bash wants to run outside the sandbox{id}"),
+                    "",
                 ),
                 boxed(width, "  $ touch ~/.cache/tool/stamp", classic),
                 boxed(width, &format!("  {quote}"), classic),
@@ -6564,17 +6866,18 @@ mod tests {
                     classic,
                 ),
                 boxed(width, &hint(choices[3], copy::APPROVAL_DENY_HINT), classic),
-                boxed(
+                edge(
                     width,
-                    if classic {
-                        copy::APPROVAL_KEYS_ASCII
-                    } else {
-                        copy::APPROVAL_KEYS
-                    },
+                    false,
                     classic,
+                    &keys_text(copy::APPROVAL_KEYS, classic),
+                    "",
                 ),
-                edge(width, false, classic),
-            ]
+            ];
+            if id.is_empty() {
+                rows.insert(1, boxed(width, "  call_1", classic));
+            }
+            rows
         };
         let round = [
             "  y  Allow once",
@@ -6590,26 +6893,26 @@ mod tests {
                 "{width} columns"
             );
         }
-        // Too narrow for the hints: the labels stand alone, and the title
-        // and quote wrap or cut.
+        // Too narrow for the hints and for the title in the edge: the labels
+        // stand alone, and the title wraps whole inside the frame.
         let mut app = panel_app(FrameStyle::Round, Tones::TrueColor, 40, "a");
-        let (rows, _) = draw(&mut app, 40, 20);
-        let title = row_index(&rows, "bash wants to");
         assert_eq!(
-            rows[title].trim_end(),
-            "  │ ◆ bash wants to run outside the  │"
-        );
-        assert_eq!(
-            rows[title + 2].trim_end(),
-            "  │   “The build cache lives outside │"
-        );
-        assert_eq!(
-            rows[title + 3].trim_end(),
-            "  │   the workspace.”                │"
-        );
-        assert_eq!(
-            rows[title + 7].trim_end(),
-            "  │ ▸ a  Allow for this session      │"
+            panel_rows(&mut app, 40),
+            [
+                "  ╭──────────────────────────────────╮",
+                "  │ ◆ bash wants to run outside the  │",
+                "  │   sandbox  call_1                │",
+                "  │   $ touch ~/.cache/tool/stamp    │",
+                "  │   “The build cache lives outside │",
+                "  │   the workspace.”                │",
+                "  │   Arguments:                     │",
+                "  │   timeout: 30                    │",
+                "  │   y  Allow once                  │",
+                "  │ ▸ a  Allow for this session      │",
+                "  │   f  Switch to full access       │",
+                "  │   n  Deny                        │",
+                "  ╰─ ↑↓ · Enter select · Esc cancel ─╯",
+            ]
         );
         let classic = [
             "  y  Allow once",
@@ -6623,29 +6926,34 @@ mod tests {
 
     #[test]
     fn a_deny_note_takes_the_answers_rows_and_keeps_the_panels_height() {
-        for (frame, lead, caret) in [
-            (FrameStyle::Round, "›", "▏"),
-            (FrameStyle::Classic, ">", "_"),
-        ] {
+        for frame in [FrameStyle::Round, FrameStyle::Classic] {
             let classic = frame == FrameStyle::Classic;
+            let mut app = panel_app(frame, Tones::None, 80, "");
+            let height = panel_rows(&mut app, 80).len();
             let mut app = panel_app(frame, Tones::None, 80, "nuse the cache");
             let rows = panel_rows(&mut app, 80);
-            assert_eq!(rows.len(), 12);
-            assert_eq!(rows[6], boxed(80, copy::APPROVAL_NOTE, classic));
-            assert_eq!(
-                rows[7],
-                boxed(80, &format!("{lead} use the cache{caret}"), classic)
-            );
+            assert_eq!(rows.len(), height);
+            let label = sheet_words(copy::APPROVAL_NOTE, classic);
+            assert_eq!(rows[5], boxed(80, &label, classic));
+            assert_eq!(rows[6], boxed(80, "> use the cache", classic));
+            assert_eq!(rows[7], boxed(80, "", classic));
             assert_eq!(rows[8], boxed(80, "", classic));
-            assert_eq!(rows[9], boxed(80, "", classic));
-            assert_eq!(rows[10], boxed(80, copy::APPROVAL_NOTE_KEYS, classic));
-            assert_eq!(rows[11], edge(80, false, classic));
+            let keys = keys_text(copy::APPROVAL_NOTE_KEYS, classic);
+            assert_eq!(rows[9], edge(80, false, classic, &keys, ""));
         }
         // A note longer than its row shows its end, where the caret is.
         let long = format!("n{}end", "x".repeat(100));
         let mut app = panel_app(FrameStyle::Round, Tones::None, 60, &long);
-        let rows = panel_rows(&mut app, 60);
-        assert!(rows[7].contains("xxxend▏"), "{}", rows[7]);
+        let (rows, _) = draw(&mut app, 60, 20);
+        let note = row_index(&rows, "xxxend");
+        let cells = row_cells(&mut app, 60, u16::try_from(note).unwrap());
+        assert!(
+            style_at(&cells, "end", 3)
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "{}",
+            rows[note]
+        );
     }
 
     /// The cells of row `y` of a `width` by 20 screen, the reset colour
@@ -6666,92 +6974,57 @@ mod tests {
             .collect()
     }
 
-    // Bake: the panel's colours under each colour level: the title and
-    // the chosen answer in the waiting yellow, the command in the code
-    // colour of Markdown answers, the justification dim and italic, the
-    // frame, keys, and hints dim. Under NO_COLOR only the modifiers stay.
+    // Bake: the panel's colours under each colour level: the title's mark in
+    // the waiting yellow and its words bold, the chosen answer in the accent
+    // a list's selection has, the command in the code colour of Markdown
+    // answers, the justification dim and italic, the frame, keys, and hints
+    // dim. Under NO_COLOR only the modifiers stay.
     #[test]
     fn the_approval_panel_colours_follow_the_palette_under_every_level() {
         let rgb = |r, g, b| Some(Color::Rgb(r, g, b));
-        for (tones, notice, code) in [
+        for (tones, notice, code, accent) in [
             (
                 Tones::TrueColor,
                 rgb(0xfa, 0xcc, 0x15),
                 rgb(0xc4, 0xb5, 0xfd),
+                Some(Color::Cyan),
             ),
-            (Tones::Ansi, Some(Color::Yellow), Some(Color::Magenta)),
-            (Tones::None, None, None),
+            (
+                Tones::Ansi,
+                Some(Color::Yellow),
+                Some(Color::Magenta),
+                Some(Color::Cyan),
+            ),
+            (Tones::None, None, None, None),
         ] {
             let mut app = panel_app(FrameStyle::Round, tones, 80, "a");
             let (rows, _) = draw(&mut app, 80, 20);
             let title = u16::try_from(row_index(&rows, "bash wants to")).unwrap();
-            let at = |app: &mut State, y: u16, needle: &str| -> Style {
-                style_at(&row_cells(app, 80, y), needle, 0)
-            };
-            let fg_mods = |style: Style| (style.fg, style.add_modifier);
-            assert_eq!(
-                fg_mods(at(&mut app, title - 1, "╭")),
-                (None, Modifier::DIM),
-                "{tones:?}"
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title, "◆")),
-                (notice, Modifier::empty())
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title, "bash wants")),
-                (notice, Modifier::BOLD)
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title, "call_1")),
-                (None, Modifier::DIM)
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 1, "$ touch")),
-                (code, Modifier::empty())
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 2, "“The")),
-                (None, Modifier::DIM | Modifier::ITALIC)
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 3, "Arguments:")),
-                (None, Modifier::DIM)
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 4, "timeout")),
-                (None, Modifier::empty())
-            );
-            // The answers: the chosen one marked and bold in the waiting
-            // tone, the others plain with a dim key.
-            assert_eq!(
-                fg_mods(at(&mut app, title + 5, "y ")),
-                (None, Modifier::DIM)
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 5, "Allow once")),
-                (None, Modifier::empty())
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 6, "▸")),
-                (notice, Modifier::empty())
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 6, "a ")),
-                (notice, Modifier::empty())
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 6, "Allow for")),
-                (notice, Modifier::BOLD)
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 6, "same tool")),
-                (None, Modifier::DIM)
-            );
-            assert_eq!(
-                fg_mods(at(&mut app, title + 9, "↑↓")),
-                (None, Modifier::DIM)
-            );
+            let plain = Modifier::empty();
+            for (row, needle, fg, modifiers) in [
+                (0, "╭", None, Modifier::DIM),
+                (0, "◆", notice, plain),
+                (0, "bash wants", None, Modifier::BOLD),
+                (0, "call_1", None, Modifier::DIM),
+                (1, "$ touch", code, plain),
+                (2, "“The", None, Modifier::DIM | Modifier::ITALIC),
+                (3, "Arguments:", None, Modifier::DIM),
+                (4, "timeout", None, plain),
+                (5, "y ", None, Modifier::DIM),
+                (5, "Allow once", None, plain),
+                (6, "▸", accent, Modifier::BOLD),
+                (6, "a ", accent, Modifier::BOLD),
+                (6, "Allow for", accent, Modifier::BOLD),
+                (6, "same tool", None, Modifier::DIM),
+                (9, "↑↓", None, Modifier::DIM),
+            ] {
+                let style = style_at(&row_cells(&mut app, 80, title + row), needle, 0);
+                assert_eq!(
+                    (style.fg, style.add_modifier),
+                    (fg, modifiers),
+                    "{tones:?} {needle}"
+                );
+            }
         }
     }
 
@@ -6776,32 +7049,31 @@ mod tests {
             ])),
         );
         let (rows, _) = draw(&mut app, 80, 20);
-        let title = row_index(&rows, "needs your confirmation");
-        let text: Vec<&str> = rows[title..title + 8]
-            .iter()
-            .map(|r| r.trim_end())
-            .collect();
         assert_eq!(
-            text,
+            sheet_lines(&rows),
             [
-                boxed(80, "◆ write needs your confirmation  call_9", false).as_str(),
-                boxed(80, "  NOTES.md", false).as_str(),
+                edge(
+                    80,
+                    true,
+                    false,
+                    "◆ write needs your confirmation  call_9",
+                    ""
+                ),
+                boxed(80, "  NOTES.md", false),
                 boxed(
                     80,
                     "  PreToolUse hook asks: writes to the release notes",
                     false
-                )
-                .as_str(),
-                boxed(80, "  Arguments:", false).as_str(),
-                boxed(80, "  content: hi", false).as_str(),
-                boxed(80, "  y  Allow once", false).as_str(),
+                ),
+                boxed(80, "  Arguments:", false),
+                boxed(80, "  content: hi", false),
+                boxed(80, "  y  Allow once", false),
                 boxed(
                     80,
                     &format!("  n  Deny{:<6}  {}", "", copy::APPROVAL_DENY_HINT),
                     false
-                )
-                .as_str(),
-                boxed(80, copy::APPROVAL_PREPARING, false).as_str(),
+                ),
+                edge(80, false, false, &preparing(), ""),
             ]
         );
     }
@@ -6826,15 +7098,21 @@ mod tests {
         assert!(screen.contains("Arguments:"));
         assert!(screen.contains("command: curl -fsS https://example.com"));
         // Not armed yet: no key but Esc is offered.
-        assert!(screen.contains(copy::APPROVAL_PREPARING), "{screen}");
-        assert!(!screen.contains(copy::APPROVAL_KEYS), "{screen}");
+        assert!(screen.contains(&preparing()), "{screen}");
+        assert!(
+            !screen.contains(&keys_text(copy::APPROVAL_KEYS, false)),
+            "{screen}"
+        );
         // The draft stays, dimmed, below the panel.
         assert!(screen.contains("❯ d"), "{screen}");
         assert_eq!(app.approval_drawn(), Some(1), "a new showing");
         // The preparing frame counts as shown; once armed, the keys show.
         update(&mut app, Msg::ApprovalArmed(1));
         let (rows, _) = draw(&mut app, 80, 24);
-        assert!(rows.join("\n").contains(copy::APPROVAL_KEYS));
+        assert!(
+            rows.join("\n")
+                .contains(&keys_text(copy::APPROVAL_KEYS, false))
+        );
         assert_eq!(app.approval_drawn(), None, "still the same showing");
         app.draft = crate::editor::Draft::default();
         update(
@@ -6887,31 +7165,37 @@ mod tests {
             screen.contains("call_abcdefghijklmnop/2  from codemode call_abcdef…"),
             "{screen}"
         );
-        // With others queued at 80 columns, a provider's 30-character id
-        // keeps the queue count, and the label that no longer fits whole
-        // gives way.
+        // A provider's 30-character id stays whole at 80 columns, on a row of
+        // its own under the title, and a queue leaves both where they are.
         let id = "toolu_01abcdefghijklmnopqrstuv";
         assert_eq!(id.chars().count(), 30);
-        update(
-            &mut app,
-            Msg::Runtime(crate::runtime::RuntimeUpdate::Approvals(vec![
-                approval(id),
-                approval("call_2"),
-            ])),
+        let shown = |app: &mut State, queue: Vec<crate::runtime::Approval>, width| {
+            update(
+                app,
+                Msg::Runtime(crate::runtime::RuntimeUpdate::Approvals(queue)),
+            );
+            sheet_lines(&draw(app, width, 24).0)
+        };
+        let alone = shown(&mut app, vec![approval(id)], 80);
+        let queued = shown(&mut app, vec![approval(id), approval("call_2")], 80);
+        assert_eq!(
+            queued[0],
+            edge(80, true, false, "◆ bash needs your confirmation", "1/2")
         );
-        let (rows, _) = draw(&mut app, 80, 24);
-        let head = &rows[row_index(&rows, "needs your confirmation")];
-        assert!(
-            head.contains(&format!("needs your confirmation  {id}/2  1/2")),
-            "{head}"
+        assert_eq!(
+            queued[1],
+            boxed(80, &format!("  {id}/2  from codemode toolu_01abc…"), false)
         );
-        assert!(!head.contains(copy::APPROVAL_FROM_CODEMODE), "{head}");
-        // Where the label fits, it follows the count.
-        let (rows, _) = draw(&mut app, 120, 24);
-        let head = &rows[row_index(&rows, "needs your confirmation")];
+        assert_eq!(alone[1..], queued[1..]);
+        // Where the id fits after the title it stays there.
+        let mut queue = vec![approval(id), approval("call_2")];
+        queue[0].parent_call_id = None;
+        let queued = shown(&mut app, queue, 100);
         assert!(
-            head.contains(&format!("{id}/2  1/2  from codemode toolu_01abc…")),
-            "{head}"
+            queued[0].contains(&format!("needs your confirmation  {id}/2 ─"))
+                && queued[0].ends_with("─ 1/2 ─╮"),
+            "{}",
+            queued[0]
         );
     }
 
@@ -7130,8 +7414,8 @@ mod tests {
     }
 
     // Bake: one standing row says what is in flight, across both kinds:
-    // how many run, how many failed or finished, and the newest running
-    // task with its command and time. Narrower, it gives up its parts one
+    // how many run, how many failed or finished, and the one running task
+    // with what it does and its time. Narrower, it gives up its parts one
     // at a time, the least needed first, and never cuts a count.
     #[test]
     fn the_standing_row_gives_way_part_by_part() {
@@ -7145,6 +7429,7 @@ mod tests {
             state,
             route: Some("faux/faux-2".into()),
             detail: Some("Counted 12 files.".into()),
+            elapsed: None,
             file: Some(format!("/s/subagents/{id}.jsonl")),
         };
         update(
@@ -7158,13 +7443,23 @@ mod tests {
             let room = columns - 4 - row.chars().count() - "Ctrl+G".len();
             format!("{row}{}Ctrl+G", " ".repeat(room + 2))
         };
-        // A running agent is named, in the accent, without a time: the
-        // runtime reports none for agents.
+        // A running agent shows its activity; the runtime gave this one no
+        // time.
         // The standing row is the one above the status line.
         let (rows, _) = draw(&mut app, 80, 14);
         assert_eq!(
             rows[rows.len() - 2].trim_end(),
-            key("  Tasks  1 running · 1 done │ ● Child c1", 80),
+            key(
+                "  Tasks  1 running · 1 done │ ● Child c1  Counted 12 files.",
+                80
+            ),
+        );
+        update(
+            &mut app,
+            Msg::Runtime(RuntimeUpdate::Agents(vec![child(
+                "c2",
+                AgentState::Idle(Some(Ended::Completed)),
+            )])),
         );
         update(
             &mut app,
@@ -7185,14 +7480,14 @@ mod tests {
             (
                 160,
                 key(
-                    "  Tasks  2 running · 1 done │ ● bash-1  bun run build --release --workspace  1m 12s",
+                    "  Tasks  1 running · 1 done │ ● bash-1  bun run build --release --workspace  1m 12s",
                     160,
                 ),
             ),
             (
                 120,
                 key(
-                    "  Tasks  2 running · 1 done │ ● bash-1  bun run build --release --workspace  1m 12s",
+                    "  Tasks  1 running · 1 done │ ● bash-1  bun run build --release --workspace  1m 12s",
                     120,
                 ),
             ),
@@ -7200,31 +7495,230 @@ mod tests {
             (
                 80,
                 key(
-                    "  Tasks  2 running · 1 done │ ● bash-1  bun run build --relea…  1m 12s",
+                    "  Tasks  1 running · 1 done │ ● bash-1  bun run build --relea…  1m 12s",
                     80,
                 ),
             ),
             // ...down to FLEX_MIN, then drops whole while keeping all counts...
             (
                 64,
-                key("  Tasks  2 running · 1 done │ ● bash-1  1m 12s", 64),
+                key("  Tasks  1 running · 1 done │ ● bash-1  1m 12s", 64),
             ),
             (
                 60,
-                key("  Tasks  2 running · 1 done │ ● bash-1  1m 12s", 60),
+                key("  Tasks  1 running · 1 done │ ● bash-1  1m 12s", 60),
             ),
             // ...and without the key, which needs 60 columns, the command fits again.
             (
                 59,
-                "  Tasks  2 running · 1 done │ ● bash-1  bun run…  1m 12s".into(),
+                "  Tasks  1 running · 1 done │ ● bash-1  bun run…  1m 12s".into(),
             ),
-            // Then command drops, time drops, featured task drops, and words->marks.
-            (48, "  Tasks  2 running · 1 done │ ● bash-1  1m 12s".into()),
-            (40, "  Tasks  2 running · 1 done │ ● bash-1".into()),
-            (30, "  Tasks  2 running · 1 done".into()),
-            (20, "  Tasks  ● 2  ✓ 1".into()),
+            // Then the counts give up their words, the task its time, and
+            // the task goes.
+            (48, "  Tasks  1 running · 1 done │ ● bash-1  1m 12s".into()),
+            (40, "  Tasks  ● 1  ✓ 1 │ ● bash-1  1m 12s".into()),
+            (30, "  Tasks  ● 1  ✓ 1 │ ● bash-1".into()),
+            (20, "  Tasks  ● 1  ✓ 1".into()),
         ];
         assert_eq!(seen, expected);
+    }
+
+    /// `app` with `agents` working agents and `shells` running shells.
+    fn busy(mut app: State, agents: u64, shells: u64) -> State {
+        use crate::agents::AgentState;
+        use crate::runtime::RuntimeUpdate;
+        let agents = (1..=agents)
+            .map(|n| {
+                let mut agent = crate::tasks::samples::agent(
+                    &format!("c{n}"),
+                    &format!("Child {n}"),
+                    AgentState::Working,
+                );
+                agent.detail = Some("bash · running the tests".into());
+                agent.elapsed = Some(Duration::from_secs(30 + n));
+                agent
+            })
+            .collect();
+        let shells = (1..=shells)
+            .map(|n| running_shell(&format!("bash-{n}"), "bun run dev", 60 + n))
+            .collect();
+        update(&mut app, Msg::Runtime(RuntimeUpdate::Agents(agents)));
+        update(&mut app, Msg::Runtime(RuntimeUpdate::Jobs(shells)));
+        app
+    }
+
+    /// The rows from the one under the composer's box to the screen's last.
+    fn under_the_box(app: &mut State, width: u16, height: u16) -> Vec<String> {
+        let (rows, _) = draw(app, width, height);
+        let edge = rows
+            .iter()
+            .rposition(|row| row.starts_with(['╰', '+']))
+            .expect("the box");
+        rows[edge + 1..]
+            .iter()
+            .map(|row| row.trim_end().to_owned())
+            .collect()
+    }
+
+    // Several running tasks take a row each under the counts, at most
+    // three, the rest counted; the open tray lists them itself.
+    #[test]
+    fn running_tasks_are_listed_under_the_counts_until_the_tray_opens() {
+        let live = || State::live(FrameStyle::Round, Tones::None, Vec::new());
+        let mut app = busy(live(), 1, 1);
+        assert_eq!(
+            under_the_box(&mut app, 60, 24),
+            [
+                "  Tasks  2 running                                  Ctrl+G",
+                "  ● bash-1   bun run dev                            1m 01s",
+                "  ● Child 1  bash · running the tests                  31s",
+                "  ◆ no model",
+            ]
+        );
+        // The clocks go on without a new report.
+        update(&mut app, Msg::Tick(Duration::from_secs(5)));
+        let later = under_the_box(&mut app, 60, 24);
+        assert!(later[1].ends_with("  1m 06s"), "{later:#?}");
+        assert!(later[2].ends_with("     36s"), "{later:#?}");
+        let mut app = busy(live(), 2, 3);
+        let rows = under_the_box(&mut app, 60, 24);
+        assert_eq!(rows.len(), 5, "{rows:#?}");
+        assert!(
+            rows[0].starts_with("  Tasks  5 running  +2 more"),
+            "{rows:#?}"
+        );
+        app.frame = FrameStyle::Classic;
+        let rows = under_the_box(&mut app, 60, 24);
+        assert!(rows[1].starts_with("  * bash-3  bun run dev"), "{rows:#?}");
+        ctrl_g(&mut app);
+        let rows = under_the_box(&mut app, 60, 24);
+        assert_eq!(rows[0], "  Tasks  5 running", "{rows:#?}");
+        assert_eq!(rows[1], "  Agents 2", "{rows:#?}");
+    }
+
+    // Short of rows, the running tasks' rows give way one by one before the
+    // transcript's minimum, the header counting what they leave out; with
+    // none left it names the newest again.
+    #[test]
+    fn the_running_rows_give_way_on_a_short_terminal() {
+        let mut app = busy(
+            State::live(FrameStyle::Round, Tones::None, Vec::new()),
+            0,
+            3,
+        );
+        let mut at = |height| under_the_box(&mut app, 60, height);
+        assert_eq!(at(12).len(), 5);
+        let two = at(11);
+        assert!(
+            two[0].starts_with("  Tasks  3 running  +1 more"),
+            "{two:#?}"
+        );
+        assert!(two[1].starts_with("  ● bash-3 "), "{two:#?}");
+        assert_eq!(two.len(), 4);
+        let one = at(10);
+        assert!(
+            one[0].starts_with("  Tasks  3 running  +2 more"),
+            "{one:#?}"
+        );
+        assert_eq!(one.len(), 3);
+        let none = at(9);
+        assert!(
+            none[0].starts_with("  Tasks  3 running │ ● bash-3  bun run dev  1m 03s"),
+            "{none:#?}"
+        );
+        assert_eq!(none.len(), 2);
+    }
+
+    // Bake: the crew panel and the tasks speak alike: a bold label, the
+    // same words for the counts, one mark for each state, the key at the
+    // right, and times that end in one column.
+    #[test]
+    fn the_crew_and_the_tasks_share_one_vocabulary() {
+        use crate::crew::{CrewMember, CrewState};
+        use crate::runtime::RuntimeUpdate;
+        let mut app = busy(
+            State::live(FrameStyle::Round, Tones::None, Vec::new()),
+            1,
+            1,
+        );
+        let member = |id, state| CrewMember {
+            id,
+            name: format!("alpha-{id}"),
+            state,
+            model: None,
+            tool: Some("bash".into()),
+            line: Some("running the tests".into()),
+            task: "write tests".into(),
+            age: Duration::from_secs(65),
+        };
+        let mut agents = app.agents.clone();
+        agents.push(crate::tasks::samples::mixed().remove(0));
+        update(&mut app, Msg::Runtime(RuntimeUpdate::Agents(agents)));
+        update(
+            &mut app,
+            Msg::Runtime(RuntimeUpdate::Crew(vec![
+                member(1, CrewState::Working),
+                member(2, CrewState::Idle),
+            ])),
+        );
+        let (rows, _) = draw(&mut app, 60, 24);
+        let crew = row_index(&rows, "  Crew");
+        let tasks = row_index(&rows, "  Tasks");
+        assert_eq!(
+            rows[crew..crew + 3],
+            [
+                "  Crew  1 running · 1 done                          Ctrl+X  ",
+                "  ● alpha-1  bash · running the tests               1m 05s  ",
+                "  ✓ alpha-2  running the tests                      1m 05s  ",
+            ]
+        );
+        assert_eq!(
+            rows[tasks..tasks + 3],
+            [
+                "  Tasks  2 running · 1 done                         Ctrl+G  ",
+                "  ● bash-1   bun run dev                            1m 01s  ",
+                "  ● Child 1  bash · running the tests                  31s  ",
+            ]
+        );
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        terminal.draw(|f| render(&mut app, f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in [crew, tasks] {
+            assert!(buffer[(2, y as u16)].modifier.contains(Modifier::BOLD));
+            assert!(buffer[(52, y as u16)].modifier.contains(Modifier::DIM));
+        }
+    }
+
+    // Once nothing runs, the row names the task that failed last, until
+    // something runs again or the tray opens.
+    #[test]
+    fn the_standing_row_names_the_last_failure_while_nothing_runs() {
+        use crate::jobs::JobState;
+        use crate::runtime::RuntimeUpdate;
+        let mut app = tasked(State::live(FrameStyle::Round, Tones::None, Vec::new()));
+        let agents = app.agents[..2].to_vec();
+        let mut jobs = app.jobs.clone();
+        jobs[1].state = JobState::Killed(None);
+        update(&mut app, Msg::Runtime(RuntimeUpdate::Agents(agents)));
+        update(&mut app, Msg::Runtime(RuntimeUpdate::Jobs(jobs.clone())));
+        assert!(
+            under_the_box(&mut app, 100, 24)[0].starts_with(
+                "  Tasks  1 failed · 2 done · 1 stopped │ ✗ Run the tests failed  The request failed."
+            ),
+            "{:#?}",
+            under_the_box(&mut app, 100, 24)
+        );
+        jobs[1].state = JobState::Completed(Some("exit code: 2".into()));
+        update(&mut app, Msg::Runtime(RuntimeUpdate::Jobs(jobs)));
+        assert!(
+            under_the_box(&mut app, 80, 24)[0]
+                .starts_with("  Tasks  2 failed · 2 done │ ✗ bash-2 failed  bun run dev"),
+        );
+        ctrl_g(&mut app);
+        assert_eq!(
+            under_the_box(&mut app, 80, 24)[0],
+            "  Tasks  2 failed · 2 done"
+        );
     }
 
     // A failed task's count stays longer than the dim ones, in red, as the
@@ -7235,9 +7729,10 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(48, 14)).unwrap();
         terminal.draw(|f| render(&mut app, f)).unwrap();
         let (rows, _) = draw(&mut app, 48, 14);
-        let row = &rows[rows.len() - 2];
+        let y = row_index(&rows, "Tasks  ");
+        let row = &rows[y];
         assert!(row.contains("2 running · 1 failed · 2 done"), "{row}");
-        let y = (rows.len() - 2) as u16;
+        let y = y as u16;
         let x = row
             .find("1 failed")
             .map(|byte| row[..byte].chars().count())
@@ -7250,7 +7745,10 @@ mod tests {
         assert_eq!(terminal.backend().buffer()[(x, y)].fg, Color::Red);
         // Even at a very narrow width where dim counts drop, the failed count stays.
         let (narrow, _) = draw(&mut app, 14, 14);
-        assert_eq!(narrow[narrow.len() - 2].trim_end(), "  ● 2  ✗ 1");
+        assert!(
+            narrow.iter().any(|row| row.trim_end() == "  ● 2  ✗ 1"),
+            "{narrow:#?}"
+        );
     }
 
     // A live session's subagents list under Ctrl+G with the shells, and
@@ -7267,6 +7765,7 @@ mod tests {
             state,
             route: Some("faux/faux-2".into()),
             detail: Some("Counted 12 files.".into()),
+            elapsed: None,
             file: Some(format!("/s/subagents/{id}.jsonl")),
         };
         update(
@@ -7329,6 +7828,7 @@ mod tests {
                 state: AgentState::Working,
                 route: Some("x\ty".into()),
                 detail: None,
+                elapsed: None,
                 file: None,
             }])),
         );
@@ -7400,13 +7900,7 @@ mod tests {
         let mut app = open(false, "http://127.0.0.1:8317");
         let (rows, _) = draw(&mut app, 80, 24);
         let title = row(&rows, "Sign in · CLIProxyAPI");
-        assert!(
-            rows[title]
-                .trim_end()
-                .trim_end_matches('│')
-                .trim_end()
-                .ends_with("Step 1 of 2")
-        );
+        assert!(rows[title].trim_end().ends_with("─ Step 1 of 2 ─╮"));
         assert_eq!(row(&rows, "Base URL"), title + 1);
         assert_eq!(row(&rows, "> http://127.0.0.1:8317"), title + 2);
         assert_eq!(row(&rows, "Where the key is kept"), title + 3);
@@ -7446,13 +7940,15 @@ mod tests {
         let screen = rows.join("\n");
         assert!(screen.contains("> •••••••"), "{screen}");
         assert!(!screen.contains("sk-fake"), "{screen}");
+        assert!(screen.contains("Checking the key · Esc cancel"), "{screen}");
+        // Where the title and the step do not both fit in the edge, the title
+        // takes a row and the step keeps the edge.
+        let (rows, _) = draw(&mut app, 30, 24);
+        let title = row(&rows, "│ Sign in · CLIProxyAPI");
         assert!(
-            screen.contains("Checking the key · Esc cancels"),
-            "{screen}"
+            rows[title - 1].trim_end().ends_with("─ Step 2 of 2 ─╮"),
+            "{rows:#?}"
         );
-        // Where the title and the step do not both fit, the step goes.
-        let (rows, _) = draw(&mut app, 26, 24);
-        assert!(!rows.join("\n").contains("Step"), "{rows:#?}");
     }
 
     fn open_question(app: &mut State, q: crate::dialog::QuestionDialog) {
@@ -7520,18 +8016,16 @@ mod tests {
         assert_eq!(
             sheet_lines(&rows),
             vec![
-                "  ╭──────────────────────────────────────────────────────────────────────────────╮",
-                "  │ Auth method                                                                  │",
-                "  │ Which authentication method should the service use for API clients?          │",
-                "  │                                                                              │",
-                "  │ ▸ 1. OAuth 2.0 — Browser login with refresh tokens and PKCE                  │",
-                "  │   2. API key — Static bearer token stored in ~/.bake/auth.json               │",
-                "  │   3. mTLS certificate — Client certificate pair signed by internal CA        │",
-                "  │   4. None — Local unauthenticated development endpoint                       │",
-                "  │ ──────────────────────────────────────────────────────────────────────────── │",
-                "  │   Other: type an answer…                                                     │",
-                "  │ ↑↓ move · 1-9 choose · Enter select · Esc decline                            │",
-                "  ╰──────────────────────────────────────────────────────────────────────────────╯",
+                "  ╭─ Auth method ────────────────────────────────────────────────────────────────────────────────╮",
+                "  │ Which authentication method should the service use for API clients?                          │",
+                "  │                                                                                              │",
+                "  │ ▸ 1. OAuth 2.0         Browser login with refresh tokens and PKCE                            │",
+                "  │   2. API key           Static bearer token stored in ~/.bake/auth.json                       │",
+                "  │   3. mTLS certificate  Client certificate pair signed by internal CA                         │",
+                "  │   4. None              Local unauthenticated development endpoint                            │",
+                "  │ ──────────────────────────────────────────────────────────────────────────────────────────── │",
+                "  │   Other: type an answer…                                                                     │",
+                "  ╰─ ↑↓ move · Enter/1-9 select · Esc decline ───────────────────────────────────────────────────╯",
             ]
         );
 
@@ -7542,8 +8036,7 @@ mod tests {
         assert_eq!(
             sheet_lines(&rows),
             vec![
-                "  ╭──────────────────────────────────────────────────────╮",
-                "  │ Auth method                                          │",
+                "  ╭─ Auth method ────────────────────────────────────────╮",
                 "  │ Which authentication method should the service use   │",
                 "  │ for API clients?                                     │",
                 "  │                                                      │",
@@ -7557,8 +8050,7 @@ mod tests {
                 "  │      Local unauthenticated development endpoint      │",
                 "  │ ──────────────────────────────────────────────────── │",
                 "  │   Other: type an answer…                             │",
-                "  │ ↑↓ move · 1-9 choose · Enter select · Esc decline    │",
-                "  ╰──────────────────────────────────────────────────────╯",
+                "  ╰─ ↑↓ move · Enter/1-9 select · Esc decline ───────────╯",
             ]
         );
     }
@@ -7594,19 +8086,17 @@ mod tests {
         assert_eq!(
             sheet_lines(&rows),
             vec![
-                "  ╭──────────────────────────────────────────────────────────────────────────────╮",
-                "  │ Checks                                                                       │",
-                "  │ Which checks should run before tagging the release?                          │",
-                "  │                                                                              │",
-                "  │   1. [x] Format — Run cargo fmt --check across the workspace                 │",
-                "  │   2. [ ] Clippy — Deny all warnings on every target                          │",
-                "  │ ▸ 3. [x] Tests — Execute unit and integration test suites                    │",
-                "  │   4. [ ] Fuzz — Run short parser fuzz smoke pass                             │",
-                "  │ ──────────────────────────────────────────────────────────────────────────── │",
-                "  │   Other: type an answer…                                                     │",
-                "  │   Done (2 chosen)                                                            │",
-                "  │ ↑↓ move · 1-9/Space toggle · Enter done · Esc decline                        │",
-                "  ╰──────────────────────────────────────────────────────────────────────────────╯",
+                "  ╭─ Checks ─────────────────────────────────────────────────────────────────────────────────────╮",
+                "  │ Which checks should run before tagging the release?                                          │",
+                "  │                                                                                              │",
+                "  │   1. [x] Format  Run cargo fmt --check across the workspace                                  │",
+                "  │   2. [ ] Clippy  Deny all warnings on every target                                           │",
+                "  │ ▸ 3. [x] Tests   Execute unit and integration test suites                                    │",
+                "  │   4. [ ] Fuzz    Run short parser fuzz smoke pass                                            │",
+                "  │ ──────────────────────────────────────────────────────────────────────────────────────────── │",
+                "  │   Other: type an answer…                                                                     │",
+                "  │   Done (2 chosen)                                                                            │",
+                "  ╰─ ↑↓ move · Enter submit · Space/1-9 toggle · Esc decline ────────────────────────────────────╯",
             ]
         );
 
@@ -7624,8 +8114,7 @@ mod tests {
         assert_eq!(
             sheet_lines(&rows),
             vec![
-                "  ╭──────────────────────────────────────────────────────╮",
-                "  │ Checks                                               │",
+                "  ╭─ Checks ─────────────────────────────────────────────╮",
                 "  │ Which checks should run before tagging the release?  │",
                 "  │                                                      │",
                 "  │   1. [x] Format                                      │",
@@ -7639,8 +8128,7 @@ mod tests {
                 "  │ ──────────────────────────────────────────────────── │",
                 "  │   Other: type an answer…                             │",
                 "  │   Done (2 chosen)                                    │",
-                "  │ ↑↓ · Space toggle · Enter done · Esc decline         │",
-                "  ╰──────────────────────────────────────────────────────╯",
+                "  ╰─ ↑↓ · Enter submit · Space/1-9 toggle · Esc decline ─╯",
             ]
         );
     }
@@ -7684,22 +8172,19 @@ mod tests {
         assert_eq!(
             sheet_lines(&rows),
             vec![
-                "  ╭──────────────────────────────────────────────────────────────────────────────╮",
-                "  │ Migration · alpha-1 asks                                     Question 2 of 3 │",
-                "  │ The sessions table has 4.2M rows and an active foreign key from events. How  │",
-                "  │ should we roll out the column rename without dropping in-flight writes or    │",
-                "  │ blocking readers?                                                            │",
-                "  │                                                                              │",
-                "  │ ▸ 1. Online                                                                  │",
-                "  │      Dual-write to old and new tables, backfill in batches, then cut over    │",
-                "  │   2. Maintenance window                                                      │",
-                "  │      Take brief write lock and migrate in a single transaction               │",
-                "  │   3. Skip for now                                                            │",
-                "  │      Keep legacy schema until the next release                               │",
-                "  │ ──────────────────────────────────────────────────────────────────────────── │",
-                "  │   Other: type an answer…                                                     │",
-                "  │ ↑↓ move · 1-9 choose · Enter select · Esc decline                            │",
-                "  ╰──────────────────────────────────────────────────────────────────────────────╯",
+                "  ╭─ Migration · alpha-1 asks ───────────────────────────────────────────────── Question 2 of 3 ─╮",
+                "  │ The sessions table has 4.2M rows and an active foreign key from events. How should we roll   │",
+                "  │ out the column rename without dropping in-flight writes or blocking readers?                 │",
+                "  │                                                                                              │",
+                "  │ ▸ 1. Online                                                                                  │",
+                "  │      Dual-write to old and new tables, backfill in batches, then cut over                    │",
+                "  │   2. Maintenance window                                                                      │",
+                "  │      Take brief write lock and migrate in a single transaction                               │",
+                "  │   3. Skip for now                                                                            │",
+                "  │      Keep legacy schema until the next release                                               │",
+                "  │ ──────────────────────────────────────────────────────────────────────────────────────────── │",
+                "  │   Other: type an answer…                                                                     │",
+                "  ╰─ ↑↓ move · Enter/1-9 select · Esc decline ───────────────────────────────────────────────────╯",
             ]
         );
 
@@ -7710,8 +8195,7 @@ mod tests {
         assert_eq!(
             sheet_lines(&rows),
             vec![
-                "  ╭──────────────────────────────────────────────────────╮",
-                "  │ Migration · alpha-1 asks             Question 2 of 3 │",
+                "  ╭─ Migration · alpha-1 asks ───────── Question 2 of 3 ─╮",
                 "  │ The sessions table has 4.2M rows and an active       │",
                 "  │ foreign key from events. How should we roll out the  │",
                 "  │ column rename without dropping in-flight writes or   │",
@@ -7727,8 +8211,7 @@ mod tests {
                 "  │      Keep legacy schema until the next release       │",
                 "  │ ──────────────────────────────────────────────────── │",
                 "  │   Other: type an answer…                             │",
-                "  │ ↑↓ move · 1-9 choose · Enter select · Esc decline    │",
-                "  ╰──────────────────────────────────────────────────────╯",
+                "  ╰─ ↑↓ move · Enter/1-9 select · Esc decline ───────────╯",
             ]
         );
 
@@ -7752,14 +8235,362 @@ mod tests {
         assert_eq!(
             sheet_lines(&rows),
             vec![
-                "  ╭──────────────────────────────────────────────────────╮",
-                "  │ Branch name                                          │",
+                "  ╭─ Branch name ────────────────────────────────────────╮",
                 "  │ What should the new release branch be named?         │",
                 "  │ >  Type your answer…                                 │",
-                "  │ Enter answer · ^U clear · Esc cancel                 │",
-                "  ╰──────────────────────────────────────────────────────╯",
+                "  ╰─ Enter answer · ^U clear · Esc cancel ───────────────╯",
             ]
         );
+    }
+
+    /// One of each surface that asks over the composer, armed: an approval
+    /// with its second answer chosen, and a list, a question, a field, and
+    /// an information sheet, the first two with their second row selected.
+    fn asking_surfaces(
+        frame: FrameStyle,
+        tones: Tones,
+        w: u16,
+        h: u16,
+    ) -> Vec<(&'static str, State)> {
+        use crate::dialog::{
+            DialogKind, DialogRequest, FieldDialog, InfoDialog, ListDialog, ListItem,
+            QuestionChoice, QuestionDialog,
+        };
+        use crate::runtime::RuntimeUpdate;
+        let list = ListDialog {
+            title: "Thinking level".into(),
+            items: ["low", "high", "max"]
+                .map(|level| ListItem {
+                    value: level.into(),
+                    label: level.into(),
+                    detail: Some("a hint".into()),
+                    ..ListItem::default()
+                })
+                .into(),
+            current: Some(0),
+            selected: Some(1),
+            filterable: false,
+            saves_default: true,
+            note: None,
+            search: None,
+        };
+        let question = QuestionDialog {
+            progress: Some((1, 3)),
+            question: "Which one?".into(),
+            options: ["One", "Two"]
+                .map(|label| QuestionChoice {
+                    value: label.into(),
+                    label: label.into(),
+                    description: Some("a hint".into()),
+                })
+                .into(),
+            selected: Some(1),
+            ..QuestionDialog::default()
+        };
+        let field = FieldDialog {
+            title: "Sign in".into(),
+            prompt: "Base URL".into(),
+            step: Some((1, 2)),
+            ..FieldDialog::default()
+        };
+        let info = InfoDialog {
+            title: "Session info".into(),
+            lines: (1..=30)
+                .map(|n| InfoLine::Field {
+                    label: format!("Row {n}"),
+                    value: n.to_string(),
+                })
+                .collect(),
+        };
+        let mut surfaces = Vec::new();
+        let mut app = State::live(frame, tones, Vec::new());
+        let queue = vec![escalated(4), escalated(5)];
+        update(&mut app, Msg::Runtime(RuntimeUpdate::Approvals(queue)));
+        arm(&mut app, w, h);
+        key(&mut app, Key::Char('a'));
+        surfaces.push(("approval", app));
+        for (name, kind) in [
+            ("list", DialogKind::List(list)),
+            ("question", DialogKind::Question(Box::new(question))),
+            ("field", DialogKind::Field(Box::new(field))),
+            ("info", DialogKind::Info(info)),
+        ] {
+            let mut app = State::live(frame, tones, Vec::new());
+            let request = DialogRequest { id: 1, kind };
+            update(&mut app, Msg::Runtime(RuntimeUpdate::Dialog(Some(request))));
+            arm(&mut app, w, h);
+            surfaces.push((name, app));
+        }
+        surfaces
+    }
+
+    // Bake: the approval panel and every sheet draw one frame, no wider than
+    // the cap: the title and its count in the top edge, the keys in the
+    // bottom one, in one order and one wording, ASCII in the classic frame.
+    #[test]
+    fn approvals_and_sheets_share_one_frame_and_one_key_row() {
+        let tops = [
+            ("◆ bash wants to run outside the sandbox", "1/2"),
+            ("Thinking level", "2/3"),
+            ("Question", "1 of 3"),
+            ("Sign in", "Step 1 of 2"),
+            ("Session info", "1-14/30"),
+        ];
+        let wide = [
+            "↑↓ move · Enter select · Esc cancel",
+            "↑↓ move · Enter select · ^S save as default · Esc cancel",
+            "↑↓ move · Enter/1-9 select · Esc decline",
+            "Enter continue · ^U clear · Esc cancel",
+            "↑↓ scroll · Enter/Esc close",
+        ];
+        let narrow = [
+            "↑↓ · Enter select · Esc",
+            "↑↓ · Enter · ^S save · Esc",
+            "↑↓ · Enter/1-9 select · Esc",
+            "Enter · ^U clear · Esc",
+            "↑↓ scroll · Enter/Esc close",
+        ];
+        let narrow_classic = [
+            "Up/Down, Enter select, Esc",
+            "Up/Down, Enter, ^S save, Esc",
+            "Up/Down, Enter/1-9, Esc",
+            "Enter, ^U clear, Esc",
+            "Up/Down, Enter/Esc close",
+        ];
+        for frame in [FrameStyle::Round, FrameStyle::Classic] {
+            let classic = frame == FrameStyle::Classic;
+            let narrow = if classic { narrow_classic } else { narrow };
+            for (w, keys) in [(140, wide), (80, wide), (38, narrow)] {
+                let columns = usize::from(w - 4).min(usize::from(SHEET_WIDTH)) + 4;
+                for (at, (name, mut app)) in asking_surfaces(frame, Tones::None, w, 30)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let rows = sheet_lines(&draw(&mut app, w, 30).0);
+                    let case = format!("{name} at {w}, {frame:?}: {rows:#?}");
+                    let (title, count) = tops[at];
+                    let title = if classic {
+                        title.replace('◆', "?")
+                    } else {
+                        title.to_owned()
+                    };
+                    let last = rows.len() - 1;
+                    if name == "approval" && w < 80 {
+                        // Its title wraps inside the frame, whole.
+                        assert_eq!(rows[0], edge(columns, true, classic, "", count), "{case}");
+                        let title: Vec<&str> = title.split(" the ").collect();
+                        assert!(rows[1].contains(title[0]), "{case}");
+                        assert!(rows[2].contains(title[1]), "{case}");
+                    } else {
+                        let id = if name == "approval" { "  call_1" } else { "" };
+                        let title = format!("{title}{id}");
+                        assert_eq!(
+                            rows[0],
+                            edge(columns, true, classic, &title, count),
+                            "{case}"
+                        );
+                    }
+                    let keys = sheet_words(keys[at], classic);
+                    assert_eq!(
+                        rows[last],
+                        edge(columns, false, classic, &keys, ""),
+                        "{case}"
+                    );
+                    let side = if classic { "|" } else { "│" };
+                    for row in &rows[1..last] {
+                        assert_eq!(row.width(), columns - 2, "{case}");
+                        assert!(
+                            row.starts_with(&format!("  {side} "))
+                                && row.ends_with(&format!(" {side}")),
+                            "{case}"
+                        );
+                        assert!(!classic || row.is_ascii(), "{case}");
+                    }
+                    assert!(!classic || (rows[0].is_ascii() && rows[last].is_ascii()));
+                }
+            }
+        }
+    }
+
+    // Bake: what is selected looks the same wherever it is: the mark, the
+    // accent, and a bold label, with the hint after it dim and the other
+    // rows' labels plain. NO_COLOR keeps the mark and the bold.
+    #[test]
+    fn approvals_lists_and_questions_mark_the_selection_alike() {
+        for (tones, colour) in [
+            (Tones::TrueColor, Some(Color::Cyan)),
+            (Tones::Ansi, Some(Color::Cyan)),
+            (Tones::None, None),
+        ] {
+            for (frame, mark) in [(FrameStyle::Round, "▸"), (FrameStyle::Classic, ">")] {
+                let surfaces = asking_surfaces(frame, tones, 80, 30);
+                for ((name, mut app), (label, hint, other)) in surfaces.into_iter().zip([
+                    ("Allow for this session", "same tool", "Allow once"),
+                    ("high", "a hint", "max"),
+                    ("Two", "a hint", "One"),
+                ]) {
+                    let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+                    terminal.draw(|f| render(&mut app, f)).unwrap();
+                    let buffer = terminal.backend().buffer().clone();
+                    let rows = screen(&terminal);
+                    let style = |row: usize, needle: &str| {
+                        let at = rows[row].find(needle).unwrap();
+                        let x = rows[row][..at].width() as u16;
+                        let style = buffer[(x, row as u16)].style();
+                        (
+                            style.fg.filter(|&fg| fg != Color::Reset),
+                            style.add_modifier,
+                        )
+                    };
+                    let selected = row_index(&rows, label);
+                    let case = format!("{name}, {tones:?}, {frame:?}: {}", rows[selected]);
+                    for needle in [mark, label] {
+                        assert_eq!(style(selected, needle), (colour, Modifier::BOLD), "{case}");
+                    }
+                    assert_eq!(style(selected, hint), (None, Modifier::DIM), "{case}");
+                    let other = (row_index(&rows, other), other);
+                    assert_eq!(style(other.0, other.1), (None, Modifier::empty()), "{case}");
+                    let title = rows
+                        .iter()
+                        .position(|row| {
+                            row.contains("1 of 3") || row.contains("2/3") || row.contains("1/2")
+                        })
+                        .unwrap();
+                    let words = ["bash wants", "Thinking level", "Question"];
+                    let words = words
+                        .iter()
+                        .find(|words| rows[title].contains(**words))
+                        .unwrap();
+                    assert_eq!(style(title, words), (None, Modifier::BOLD), "{case}");
+                }
+            }
+        }
+    }
+
+    // Bake: whatever the size, an approval that takes keys shows its tool and
+    // the access it asks for whole, and one it cannot show whole takes none.
+    // Neither the arming, a choice, a note, nor a longer queue changes its
+    // height.
+    #[test]
+    fn an_approval_title_is_never_cut_and_its_height_holds_still() {
+        let mut armed = 0;
+        for w in 6..=130 {
+            for h in [8, 10, 12, 16, 30] {
+                let mut app = State::live(FrameStyle::Round, Tones::None, Vec::new());
+                let ask = |queue: Vec<crate::runtime::Approval>| {
+                    Msg::Runtime(crate::runtime::RuntimeUpdate::Approvals(queue))
+                };
+                let mut first = escalated(4);
+                first.tool = "mcp__工具__deploy_everything".into();
+                update(&mut app, ask(vec![first.clone()]));
+                let wanted = approval_rows(&app, inner_width(w));
+                let (rows, _) = draw(&mut app, w, h);
+                if let Some(token) = app.approval_drawn() {
+                    armed += 1;
+                    let shown: String = rows
+                        .concat()
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && *c != '│')
+                        .collect();
+                    assert!(
+                        shown.contains("◆mcp__工具__deploy_everythingwantstorunoutsidethesandbox"),
+                        "{w}x{h}: {rows:#?}"
+                    );
+                    update(&mut app, Msg::ApprovalArmed(token));
+                }
+                assert_eq!(approval_rows(&app, inner_width(w)), wanted);
+                update(&mut app, ask(vec![first, escalated(5), escalated(6)]));
+                assert_eq!(approval_rows(&app, inner_width(w)), wanted);
+                key(&mut app, Key::Char('n'));
+                key(&mut app, Key::Char('x'));
+                draw(&mut app, w, h);
+                assert_eq!(approval_rows(&app, inner_width(w)), wanted);
+            }
+        }
+        assert!(armed > 300, "{armed}");
+    }
+
+    // Bake: a sheet's title that does not fit beside its count takes the
+    // first row inside the frame, cut only where that row is too short, and
+    // the count's own width never moves it.
+    #[test]
+    fn a_title_too_long_for_the_edge_takes_a_row_of_the_sheet() {
+        let title = "Model · 30 models from alpha, beta";
+        for (w, in_edge) in [
+            (80, true),
+            (52, true),
+            (51, false),
+            (42, false),
+            (30, false),
+        ] {
+            let mut app = State::live(FrameStyle::Round, Tones::None, Vec::new());
+            open_list(&mut app, models());
+            arm(&mut app, w, 30);
+            key(&mut app, Key::Home);
+            let first = sheet_lines(&draw(&mut app, w, 30).0);
+            key(&mut app, Key::End);
+            let last = sheet_lines(&draw(&mut app, w, 30).0);
+            assert_eq!(first.len(), last.len(), "{w}");
+            for (rows, count) in [(&first, "1/30"), (&last, "30/30")] {
+                assert!(
+                    rows[0].ends_with(&format!("─ {count} ─╮")),
+                    "{w}: {rows:#?}"
+                );
+                assert_eq!(rows[0].contains(title), in_edge, "{w}: {rows:#?}");
+                if !in_edge {
+                    let row = format!("│ {} │", pad(title, usize::from(w) - 8));
+                    assert_eq!(rows[1].trim_start(), row, "{w}");
+                }
+            }
+        }
+    }
+
+    // Bake: with no room for the frame, a sheet and an approval keep a plain
+    // title row, with the count at its right, and the keys on the last row.
+    #[test]
+    fn a_short_terminal_drops_the_frame_and_keeps_the_title_and_the_keys() {
+        for (at, title, count, keys) in [
+            (
+                0,
+                "◆ bash wants to run outside the sandbox  call_1",
+                "1/2",
+                "Enter select",
+            ),
+            (1, "Thinking level", "2/3", "Enter select"),
+            (2, "Question", "1 of 3", "Enter/1-9 select"),
+            (3, "Sign in", "Step 1 of 2", "Enter continue"),
+        ] {
+            // The shortest screen that hands the surface the keyboard.
+            let h = (3..20)
+                .find(|&h| {
+                    let (name, app) =
+                        asking_surfaces(FrameStyle::Round, Tones::None, 80, h).swap_remove(at);
+                    if name == "approval" {
+                        app.approval_armed()
+                    } else {
+                        app.dialog_ready()
+                    }
+                })
+                .unwrap();
+            let (name, mut app) =
+                asking_surfaces(FrameStyle::Round, Tones::None, 80, h).swap_remove(at);
+            let (rows, _) = draw(&mut app, 80, h);
+            let top = row_index(&rows, title);
+            let bottom = row_index(&rows, keys);
+            if name == "approval" || name == "field" || name == "question" {
+                // The frame costs these no more rows than a title row does.
+                assert!(rows[top].contains(count), "{name}: {rows:#?}");
+            }
+            assert!(bottom > top, "{name}: {rows:#?}");
+            if !rows[top].contains('╭') {
+                assert!(
+                    rows[top].starts_with(&format!("  {title}")),
+                    "{name}: {rows:#?}"
+                );
+                assert!(rows[top].trim_end().ends_with(count), "{name}: {rows:#?}");
+                assert!(rows[bottom].starts_with("  ↑↓") || rows[bottom].starts_with("  Enter"));
+            }
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ mod vt_parse;
 mod windows_input;
 
 pub use bake_tui_view::transcript::{Banner, Notice, Pill};
-pub use live::{LiveSession, UpdateCheck};
+pub use live::{AvailableUpdate, LiveSession, UpdateCheck};
 pub use terminal::{
     PreviewExit, ScreenMode, TerminalSession, run_live, run_preview, run_preview_mode,
 };

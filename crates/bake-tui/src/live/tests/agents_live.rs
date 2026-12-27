@@ -70,6 +70,7 @@ fn the_hosts_children_reach_the_view_as_they_start_and_go() {
                 state: AgentState::Unavailable,
                 route: Some("faux/faux-1".into()),
                 detail: None,
+                elapsed: None,
                 file: None,
             }][..]
         )
@@ -180,11 +181,14 @@ fn a_stop_from_the_list_ends_a_working_childs_run_as_stopped() {
         }
     };
     let working = h.until(state(AgentState::Working));
-    let id = agents(&working).expect("agents")[0].id.clone();
+    let child = &agents(&working).expect("agents")[0];
+    assert!(child.elapsed.is_some(), "its run was seen to start");
+    let id = child.id.clone();
     // Its request is in flight, so the stop has a run to end.
     h.wait_for_requests(1);
     h.port().request(Request::StopAgent(id));
-    h.until(state(AgentState::Idle(Some(Ended::Stopped))));
+    let stopped = h.until(state(AgentState::Idle(Some(Ended::Stopped))));
+    assert!(agents(&stopped).expect("agents")[0].elapsed.is_some());
     assert!(h.runtime.block_on(start).expect("start").is_ok());
     h.stop();
 }

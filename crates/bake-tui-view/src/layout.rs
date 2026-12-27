@@ -32,6 +32,9 @@ pub struct Needs {
     /// Whether the tasks' standing row is present: while any subagent or
     /// background shell is reported, or the tray is open.
     pub standing: bool,
+    /// Rows the running tasks want under the standing row
+    /// ([`crate::tasks::wanted_rows`]); zero while the tray is open.
+    pub running: u16,
     /// Rows a notice wants; zero without one.
     pub notice: u16,
     /// Rows the pending-input panel wants; zero while nothing waits.
@@ -52,9 +55,10 @@ pub struct Needs {
 
 /// Rows granted to each region, top to bottom as drawn: body, gap, the
 /// pending-input panel, the attachments panel, notice, the slash menu,
-/// the crew panel, the approval panel, the bar, the box's top edge, the draft, its bottom
-/// edge, the standing row, the tray, and the status line, always last, so
-/// it holds still while the tasks appear and the tray opens.
+/// the crew panel, the approval panel, the bar, the box's top edge, which
+/// carries the activity, the draft, its bottom edge, the standing row with
+/// the running tasks under it, the tray, and the status line, always last,
+/// so it holds still while the tasks appear and the tray opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rows {
     pub body: u16,
@@ -101,7 +105,8 @@ impl Rows {
 /// keeps above [`MIN_BODY_ROWS`] once the status line has its row and
 /// always gets up to [`MIN_TRAY_ROWS`], the status line, the gap, further
 /// draft rows up to [`composer::window_rows`] while the body keeps
-/// [`MIN_BODY_ROWS`], panels such as the notice, and the body last.
+/// [`MIN_BODY_ROWS`], panels such as the notice, the running tasks' rows
+/// while the body keeps its minimum, and the body last.
 ///
 /// The collapse order: the gap, the bottom edge, the top
 /// edge, and then the bar give way before the input. Claiming the top edge
@@ -149,6 +154,12 @@ pub fn plan(height: u16, needs: Needs) -> Rows {
     // Pending input claims before attachments.
     let pending = take(needs.pending);
     let panel = take(needs.panel);
+    // The running tasks' rows give way before the crew panel and the body's
+    // minimum: the standing row still counts them.
+    let running = take(needs.running.min(u16::MAX * standing).min(left_after_body(
+        height,
+        chrome + tray + status + gap + more + notice + menu + crew + pending + panel,
+    )));
     let body = take(u16::MAX);
     Rows {
         body,
@@ -163,7 +174,7 @@ pub fn plan(height: u16, needs: Needs) -> Rows {
         top_edge,
         composer: composer + more,
         bottom_edge,
-        standing,
+        standing: standing + running,
         tray,
         status,
     }
@@ -186,6 +197,7 @@ mod tests {
             status: true,
             readings: false,
             standing: true,
+            running: 0,
             notice: 1,
             pending: 0,
             panel: 0,
@@ -362,6 +374,43 @@ mod tests {
         }
     }
 
+    // The running tasks' rows come under the standing row, give way before
+    // the crew panel and the body's minimum, and never without the row
+    // they belong to.
+    #[test]
+    fn the_running_rows_give_way_before_the_crew_and_the_body() {
+        let want = Needs {
+            running: 3,
+            crew: 4,
+            pending: 2,
+            ..needs(1)
+        };
+        let roomy = plan(40, want);
+        assert_eq!((roomy.standing, roomy.crew), (4, 4));
+        for height in 0..40 {
+            let rows = plan(height, want);
+            assert_eq!(rows.total(), height);
+            if rows.standing > 1 {
+                assert_eq!((rows.crew, rows.pending), (4, 2), "{height}: {rows:?}");
+                assert!(rows.body >= MIN_BODY_ROWS, "{height}: {rows:?}");
+            }
+        }
+        // 7 chrome rows, the crew's 4, and the pending panel's 2 leave the
+        // body its 3 at 16; each row past that lists one task more.
+        assert_eq!(
+            [16, 17, 18, 19, 20].map(|height| plan(height, want).standing),
+            [1, 2, 3, 4, 4]
+        );
+        let without = plan(
+            40,
+            Needs {
+                standing: false,
+                ..want
+            },
+        );
+        assert_eq!(without.standing, 0);
+    }
+
     // The readings' row comes under the status line's while the body
     // keeps its minimum, and gives way before it.
     #[test]
@@ -406,6 +455,7 @@ mod tests {
                 status: true,
                 readings: false,
                 standing: false,
+                running: 0,
                 notice: 0,
                 pending: 0,
                 panel: 0,

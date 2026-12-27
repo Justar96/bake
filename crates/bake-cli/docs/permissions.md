@@ -66,16 +66,14 @@ Under `read-only` and `workspace-write`, every `bash` command runs inside a sand
 Under a confined mode with the `ask` policy, a tool call the sandbox denies may be retried once with a request for wider access and a one-sentence justification, which needs approval. Under the `never` policy no tool offers such a request, and any request is rejected. Under `ask`, someone must answer. In an interactive session the terminal shows a panel above the composer:
 
 ```
-╭──────────────────────────────────────────────────────╮
-│ ◆ bash wants to run outside the sandbox  call_1      │
+╭─ ◆ bash wants to run outside the sandbox  call_1 ────╮
 │   $ touch ~/.cache/tool/stamp                        │
 │   “The build cache lives outside the workspace.”     │
 │   y  Allow once                                      │
 │ ▸ a  Allow for this session  same tool, same access  │
 │   f  Switch to full access   no sandbox, no prompts  │
 │   n  Deny                    add a note if you like  │
-│ ↑↓ choose · Enter confirms · Esc cancels             │
-╰──────────────────────────────────────────────────────╯
+╰─ ↑↓ move · Enter select · Esc cancel ────────────────╯
 ```
 
 It shows the tool, the access it asks for, what the call would run or change (`bash`'s command, or the path `write` or `edit` changes), the model's justification, and the call's other arguments; PgUp and PgDn scroll a long request. Choose an answer with ↑↓ or its key, then press Enter:
@@ -85,6 +83,6 @@ It shows the tool, the access it asks for, what the call would run or change (`b
 - **Switch to full access** (`f`) runs this call and switches the session to the first preset that pairs `danger-full-access` with `never`, as `/permission` would. It is offered only when the preset table has one.
 - **Deny** (`n`) opens a note to the model. Type why, or leave it empty, and press Enter to deny; Esc goes back to the choices. The model gets the refusal with `. The user's note: <note>` after it.
 
-Esc cancels the request, which refuses it. Keys typed before the panel appeared, a paste, and Enter with nothing chosen never answer.
+Esc cancels the request, which refuses it. Keys typed before the panel appeared, a paste, and Enter with nothing chosen never answer. On a terminal too small to show the tool and the access it asks for in full, the request takes no answer until the terminal is larger; Esc still cancels it. The status line shows the session's current sandbox mode after the model.
 
 Print mode (`-p`) has no one to answer, so every request is refused there. Approvals fail closed: a request that is cancelled, or that waits when the session stops or the terminal closes, is refused, and nothing runs with wider access unless it is approved. Every request and its answer, with any grant or switch it makes, are written to the session file before the call runs.

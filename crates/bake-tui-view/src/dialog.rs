@@ -85,6 +85,55 @@ impl fmt::Debug for SecretText {
     }
 }
 
+/// The keys a sheet or the approval panel names, always in this order: what
+/// ↑↓ do, what acts, one key more, and what cancels, each a key and the verb
+/// for what it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogKeys<'a> {
+    /// What ↑↓ do, where they do anything.
+    pub arrows: Option<&'a str>,
+    pub act: Option<(&'a str, &'a str)>,
+    pub extra: Option<(&'a str, &'a str)>,
+    pub cancel: (&'a str, &'a str),
+}
+
+impl DialogKeys<'_> {
+    /// The keys as one row, from its longest form to its shortest: the
+    /// verbs give way first, from those that say least, then the extra key,
+    /// ↑↓, and the acting key, so the last form still names the key that
+    /// cancels.
+    pub fn forms(&self) -> Vec<String> {
+        let first_word = |verb: &'_ str| verb.split(' ').next().unwrap_or("").to_owned();
+        let arrows = self.arrows.map(|does| ("↑↓", does.to_owned()));
+        let bare_arrows = self.arrows.map(|_| ("↑↓", String::new()));
+        let act = self.act.map(|(key, does)| (key, does.to_owned()));
+        let bare_act = self.act.map(|(key, _)| (key, String::new()));
+        let extra = self.extra.map(|(key, does)| (key, does.to_owned()));
+        let short_extra = self.extra.map(|(key, does)| (key, first_word(does)));
+        let cancel = Some((self.cancel.0, self.cancel.1.to_owned()));
+        let bare_cancel = Some((self.cancel.0, String::new()));
+        [
+            [&arrows, &act, &extra, &cancel],
+            [&bare_arrows, &act, &extra, &cancel],
+            [&bare_arrows, &act, &extra, &bare_cancel],
+            [&bare_arrows, &act, &short_extra, &bare_cancel],
+            [&bare_arrows, &bare_act, &short_extra, &bare_cancel],
+            [&bare_arrows, &bare_act, &None, &bare_cancel],
+            [&None, &bare_act, &None, &bare_cancel],
+            [&None, &None, &None, &bare_cancel],
+        ]
+        .into_iter()
+        .map(|keys| {
+            keys.into_iter()
+                .flatten()
+                .map(|(key, does)| format!("{key} {does}").trim_end().to_owned())
+                .collect::<Vec<_>>()
+                .join(crate::copy::STATUS_SEP)
+        })
+        .collect()
+    }
+}
+
 /// The order of a session search.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchOrder {
@@ -239,13 +288,13 @@ pub struct FieldDialog {
     /// Dim help under the field and its error, such as where a key is kept.
     pub hint: Option<String>,
     /// The field's place in a run of fields, `(index, count)` from 1, drawn
-    /// at the title's right as `Step 1 of 2`.
+    /// at the title's right as `Step 1 of 2`, or `1/2` where that is tight.
     pub step: Option<(usize, usize)>,
     /// Dim text the empty field shows, such as what to paste.
     pub placeholder: Option<String>,
-    /// What Enter does, in the keys row: `continue` when `None`.
+    /// What Enter does, as its key says: `continue` when `None`.
     pub action: Option<String>,
-    /// What the footer says while the answer is worked on, such as a check
+    /// What the keys' place says while the answer is worked on, such as a check
     /// against a server: [`crate::copy::DIALOG_WAITING`] when `None`.
     pub working: Option<String>,
 }
@@ -963,6 +1012,30 @@ mod tests {
                 ..FieldDialog::default()
             })),
         })
+    }
+
+    // Bake: a narrow sheet drops its keys' verbs, then its extra key, before
+    // the key that acts, and always says how to cancel.
+    #[test]
+    fn keys_shorten_to_the_one_that_cancels() {
+        let forms = crate::copy::DIALOG_LIST_SAVE_KEYS.forms();
+        assert_eq!(
+            forms,
+            [
+                "↑↓ move · Enter select · ^S save as default · Esc cancel",
+                "↑↓ · Enter select · ^S save as default · Esc cancel",
+                "↑↓ · Enter select · ^S save as default · Esc",
+                "↑↓ · Enter select · ^S save · Esc",
+                "↑↓ · Enter · ^S save · Esc",
+                "↑↓ · Enter · Esc",
+                "Enter · Esc",
+                "Esc",
+            ]
+        );
+        // A sheet that takes no other key names none, however wide.
+        for form in crate::copy::DIALOG_WAITING_KEYS.forms() {
+            assert!(!form.contains("Enter"), "{form}");
+        }
     }
 
     // Pi model-selector.test.ts "keeps the current model marked while

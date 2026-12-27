@@ -41,6 +41,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::activity::Tones;
+use crate::card_copy::{self, Card, Content};
 use crate::cards;
 use crate::codemode::{self, Codemode, NestedCall, NestedStatus};
 use crate::copy;
@@ -219,6 +220,18 @@ pub struct Notice {
     /// The tag before it, such as `update`.
     pub tag: String,
     pub text: String,
+}
+
+impl Notice {
+    /// The notice of a published release, `latest`, newer than `installed`.
+    pub fn update(latest: &str, installed: &str) -> Self {
+        Self {
+            tag: copy::UPDATE.to_owned(),
+            text: copy::UPDATE_NOTICE
+                .replace("{latest}", latest)
+                .replace("{installed}", installed),
+        }
+    }
 }
 
 impl Row {
@@ -704,18 +717,15 @@ pub fn edge_colour(state: CallState, tones: Tones) -> Option<Color> {
 }
 
 /// Draws `lines`, a call laid out from column [`RAIL`] at most `width` less
-/// [`BOX_PAD`] cells wide, in a rounded box as wide as its widest row needs,
-/// and at most `width` less one cell, so a cell stays clear of the
-/// scrollbar: a short call's box ends near its text. Its first row rides in
-/// the top edge after `╭─`, so the state mark sits at column 3; every other
-/// row moves one cell right too, behind `│`, which keeps the output under
-/// the tool's name and a wrapped argument under its first row. The rows'
-/// text keeps as many cells before the right edge as it has after the left
-/// one, so a diff's coloured rows stand as far from either edge. A row's
-/// trailing blanks without a background do not widen the box; a coloured
-/// row, such as a diff's, counts whole. A call of one row, such as a read,
-/// stays one row, unboxed, so a run of them reads as a list; it moves one
-/// cell right as well, so every call's mark is at column 3.
+/// [`BOX_PAD`] cells wide, in a rounded box that always ends in the same
+/// column, two cells before `width`, however short its text: the longest row
+/// keeps [`BODY`] cells before the right edge, as many as after the left. Its first row rides in the top edge
+/// after `╭─`, so the state mark sits at column 3, with the status that
+/// rides on it ([`ride`]) at the edge's right end; every other row moves
+/// one cell right too, behind `│`, which keeps the output under the tool's
+/// name and a wrapped argument under its first row. A call of one row, such
+/// as a read, stays one row, unboxed, so a run of them reads as a list; it
+/// moves one cell right as well, so every call's mark is at column 3.
 fn frame(lines: &mut Vec<Line<'static>>, width: usize, edge: Color) {
     if width < MIN_BOX_WIDTH {
         return;
@@ -726,54 +736,46 @@ fn frame(lines: &mut Vec<Line<'static>>, width: usize, edge: Color) {
         return;
     }
     let edge = Style::new().fg(edge);
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::with_capacity(lines.len());
+    let right = width - 2;
+    let used = |row: &[Span<'static>]| -> usize { row.iter().map(Span::width).sum() };
     for (index, line) in lines.iter_mut().enumerate() {
         // A row a narrow layout could not fit is cut at the box's inside.
-        let mut spans = clip_line(std::mem::take(line), width - BOX_PAD).spans;
-        let mut row = if index == 0 {
-            drop_lead(&mut spans, RAIL);
-            vec![Span::styled("╭─", edge), pad(1)]
-        } else {
-            vec![Span::styled("│", edge)]
-        };
-        row.extend(spans);
-        if index == 0 {
-            trim_end(&mut row);
-        } else {
+        let clipped = clip_line(std::mem::take(line), width - BOX_PAD);
+        if index > 0 {
+            let mut row = vec![Span::styled("│", edge)];
+            row.extend(clipped.spans);
             trim_plain_end(&mut row);
-        }
-        rows.push(row);
-    }
-    let used = |row: &Vec<Span<'static>>| -> usize { row.iter().map(Span::width).sum() };
-    // The rows' text keeps as much room before the right edge as the output
-    // has after the left one; a wrapped argument's deeper indent does not
-    // count.
-    let gap = rows
-        .iter()
-        .skip(1)
-        .filter_map(|row| lead(&row[1..]))
-        .min()
-        .unwrap_or(BODY)
-        .clamp(1, BODY);
-    // The head needs a space, one `─`, and `╮` after it; a row its gap and
-    // `│`.
-    let needed = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| used(row) + if index == 0 { 3 } else { gap + 1 })
-        .max()
-        .unwrap_or(0);
-    let right = needed.min(width - 1);
-    for (index, (line, mut row)) in lines.iter_mut().zip(rows).enumerate() {
-        let taken = used(&row);
-        if index == 0 {
-            let fill = right.saturating_sub(taken + 2).max(1);
-            row.push(pad(1));
-            row.push(Span::styled(format!("{}╮", "─".repeat(fill)), edge));
-        } else {
-            row.push(pad(right.saturating_sub(taken + 1)));
+            row.push(pad(right.saturating_sub(used(&row) + 1)));
             row.push(Span::styled("│", edge));
+            line.spans = row;
+            continue;
         }
+        let gap = status_gap_at(&clipped);
+        let mut title = clipped.spans;
+        let mut status = gap.map_or_else(Vec::new, |gap| title.split_off(gap).split_off(2));
+        drop_lead(&mut title, RAIL);
+        trim_end(&mut title);
+        let mut row = vec![Span::styled("╭─", edge), pad(1)];
+        row.extend(title);
+        row.push(pad(1));
+        // A tag's own padding stands in for the blank beside the edge.
+        let blank = |span: Option<&Span>, end: bool| {
+            let is_blank = |text: &str| match end {
+                true => text.ends_with(' '),
+                false => text.starts_with(' '),
+            };
+            usize::from(!span.is_some_and(|span| is_blank(&span.content)))
+        };
+        let mut tail = vec![Span::styled("╮", edge)];
+        if !status.is_empty() {
+            let (before, after) = (blank(status.first(), false), blank(status.last(), true));
+            tail = vec![pad(before)];
+            tail.append(&mut status);
+            tail.extend([pad(after), Span::styled("─╮", edge)]);
+        }
+        let fill = right.saturating_sub(used(&row) + used(&tail)).max(1);
+        row.push(Span::styled("─".repeat(fill), edge));
+        row.extend(tail);
         line.spans = row;
     }
     lines.push(Line::from(Span::styled(
@@ -782,21 +784,18 @@ fn frame(lines: &mut Vec<Line<'static>>, width: usize, edge: Color) {
     )));
 }
 
-/// The blank cells without a background that open `spans`, or `None` for a
-/// row with nothing else.
-fn lead(spans: &[Span<'static>]) -> Option<usize> {
-    let mut cells = 0;
-    for span in spans {
-        if span.style.bg.is_some_and(|bg| bg != Color::Reset) {
-            return Some(cells);
-        }
-        let blank = span.content.len() - span.content.trim_start_matches(' ').len();
-        cells += blank;
-        if blank < span.content.len() {
-            return Some(cells);
-        }
-    }
-    None
+/// The two blank cells [`ride`] puts before a status: a span each, which
+/// nothing else draws side by side, so [`status_gap_at`] finds them.
+fn status_gap() -> [Span<'static>; 2] {
+    [pad(1), pad(1)]
+}
+
+/// The index of the span where the gap before `line`'s status starts, when
+/// one rides on it. A running call's mark is a blank when unlit, before the
+/// blank after it, so a row's lead, mark, and that blank are passed over.
+pub(crate) fn status_gap_at(line: &Line<'_>) -> Option<usize> {
+    let gap = status_gap();
+    (3..line.spans.len().saturating_sub(2)).find(|&i| line.spans[i..i + 2] == gap)
 }
 
 /// Removes the blank cells that end `spans` where no background shows.
@@ -1047,6 +1046,7 @@ pub(crate) fn hang_with_copy(
                         wrapped_from_prev,
                         wrapped_to_next,
                     }),
+                    card: None,
                 });
             }
             line
@@ -1155,7 +1155,7 @@ pub(crate) fn expand_tabs_with_runs(
 
 /// Maps each grapheme of `raw` to its byte range in `expanded` using the exact
 /// same [`expand_tabs_core`] pass.
-fn mapped_graphemes(raw: &str, initial_col: usize) -> Vec<(usize, usize, usize, usize)> {
+pub(crate) fn mapped_graphemes(raw: &str, initial_col: usize) -> Vec<(usize, usize, usize, usize)> {
     let mut units = Vec::new();
     let _ = expand_tabs_core(
         raw,
@@ -1328,6 +1328,7 @@ pub(crate) fn hang_runs_with_copy(
                         wrapped_from_prev,
                         wrapped_to_next,
                     }),
+                    card: None,
                 });
             }
             line
@@ -1441,7 +1442,13 @@ fn present_row_with_copy(
     let mut counted = false;
     let mut lines = Vec::new();
     let open = opening(index.checked_sub(1).map(|i| &rows[i]), row, width, look);
-    push_visual_copy(&mut copy, &open);
+    if let Some(copy) = copy.as_deref_mut() {
+        // The rule over a prompt only decorates; the blank row stays.
+        copy.extend(open.iter().map(|line| match line.spans.is_empty() {
+            true => CopyLine::visual(String::new()),
+            false => CopyLine::decoration(line.to_string()),
+        }));
+    }
     lines.extend(open);
     let rail = || vec![pad(RAIL)];
     // Inside a box, a call's text keeps clear of the box's right edge.
@@ -1525,7 +1532,7 @@ fn present_row_with_copy(
                     detail,
                     hinted && index + 1 == skills.len(),
                 );
-                push_visual_copy(&mut copy, &block);
+                push_card_copy(&mut copy, &block, width, look);
                 lines.extend(block);
             }
         }
@@ -1606,7 +1613,22 @@ fn present_row_with_copy(
             };
             let (block, has_count) = finish_action(block, width, inner, look, *state, fold, hinted);
             counted = has_count;
-            push_visual_copy(&mut copy, &block);
+            if let Some(copy) = copy.as_deref_mut() {
+                let label = clean_line(tool).width() + 1;
+                let mark = mark_of(*state, look).0.width() + 1;
+                let column = RAIL + mark + TOOL_WIDTH.max(label + 1);
+                let named = fields.is_empty().then_some((argument.as_str(), column));
+                copy.extend(card_copy::lines(
+                    &block,
+                    Card {
+                        look,
+                        framed: framed(look, width),
+                        argument: named.filter(|(text, _)| !text.trim().is_empty()),
+                        status: summary.as_deref(),
+                        content: call_content(tool, argument, output, *state, detail, inner),
+                    },
+                ));
+            }
             lines.extend(block);
         }
         Row::Codemode(script) => {
@@ -1618,7 +1640,21 @@ fn present_row_with_copy(
             let (block, has_count) =
                 finish_action(block, width, inner, look, script.state, fold, hinted);
             counted = has_count;
-            push_visual_copy(&mut copy, &block);
+            if let Some(copy) = copy.as_deref_mut() {
+                let lines: Vec<String> =
+                    script.code.trim_end().lines().map(str::to_owned).collect();
+                let digits = lines.len().to_string().len();
+                copy.extend(card_copy::lines(
+                    &block,
+                    Card {
+                        look,
+                        framed: framed(look, width),
+                        argument: None,
+                        status: None,
+                        content: Content::Script { lines, digits },
+                    },
+                ));
+            }
             lines.extend(block);
         }
         Row::Visual(shown) => {
@@ -1627,11 +1663,91 @@ fn present_row_with_copy(
             if let Some(edge) = edge_colour(shown.state, look.tones) {
                 frame(&mut block, width, edge);
             }
-            push_visual_copy(&mut copy, &block);
+            push_card_copy(&mut copy, &block, width, look);
             lines.extend(block);
         }
     }
     (lines, counted)
+}
+
+/// Whether a card `width` cells wide is boxed once it has two rows.
+fn framed(look: Look, width: usize) -> bool {
+    boxes(look) && width >= MIN_BOX_WIDTH
+}
+
+/// The copies of a card whose rows map to no text of its own: what it
+/// draws, without its box.
+fn push_card_copy(
+    copy: &mut Option<&mut Vec<CopyLine>>,
+    block: &[Line<'static>],
+    width: usize,
+    look: Look,
+) {
+    if let Some(copy) = copy.as_deref_mut() {
+        copy.extend(card_copy::lines(
+            block,
+            Card {
+                look,
+                framed: framed(look, width),
+                argument: None,
+                status: None,
+                content: Content::Drawn,
+            },
+        ));
+    }
+}
+
+/// The text a call's body was drawn from, as [`present_call`] draws it.
+fn call_content(
+    tool: &str,
+    argument: &str,
+    output: &[String],
+    state: CallState,
+    detail: Detail,
+    width: usize,
+) -> Content {
+    let full = detail == Detail::Full;
+    match kind(tool) {
+        _ if state == CallState::Failed => {}
+        Kind::Edit => {
+            let mut rows = diff::parse(output);
+            if !full {
+                rows.truncate(cards::shown(rows.len(), DIFF_ROWS));
+            }
+            let digits = diff::number_width(&rows);
+            let split = (width >= SPLIT_MIN).then(|| split_cells(width - BODY).0);
+            return Content::Diff {
+                rows,
+                digits,
+                split,
+            };
+        }
+        Kind::Write => {
+            let lines: Vec<String> = output
+                .iter()
+                .map(|line| line.strip_prefix('+').unwrap_or(line).to_owned())
+                .collect();
+            let digits = code_digits(1, lines.len(), detail, WRITE_ROWS);
+            return Content::Code {
+                lines,
+                digits,
+                marked: true,
+            };
+        }
+        Kind::Read if full => {
+            let end = output.iter().rposition(|line| !line.trim().is_empty());
+            let lines = output[..end.map_or(0, |i| i + 1)].to_vec();
+            let digits = code_digits(read_start(argument).1, lines.len(), detail, EXPANDED_ROWS);
+            return Content::Code {
+                lines,
+                digits,
+                marked: false,
+            };
+        }
+        Kind::Grep | Kind::List | Kind::WebSearch => return Content::Drawn,
+        _ => {}
+    }
+    Content::Output(json_lines(output).unwrap_or_else(|| output.to_vec()))
 }
 
 fn user_lines(
@@ -2265,7 +2381,8 @@ pub(crate) fn bounded(
 }
 
 /// Puts a call's status, such as `2 lines`, two cells after the last row's
-/// text, so it reads with the call at any width. When it does not fit there,
+/// text, so it reads with the call at any width; a box moves one on its
+/// first row to the edge's right end ([`frame`]). When it does not fit there,
 /// it takes rows of its own opening with `lead`, under the argument, and
 /// wraps there rather than being cut: a one-run status in its own style, and
 /// one of several runs, such as tags, as dim text.
@@ -2281,7 +2398,7 @@ pub(crate) fn ride(
     }
     let last = lines.last_mut().expect("a head has a row");
     if last.width() + 2 + cells <= width {
-        last.spans.push(pad(2));
+        last.spans.extend(status_gap());
         last.spans.extend(summary);
         return;
     }
@@ -2354,6 +2471,29 @@ fn change_mark(change: Change, look: Look) -> &'static str {
         (Change::Removed, false) => "-",
         (Change::Added, false) => "+",
     }
+}
+
+/// The change a drawn unified diff row shows, by its mark's glyph and
+/// colour.
+pub(crate) fn change_of(line: &Line<'_>, look: Look) -> Change {
+    [Change::Removed, Change::Added]
+        .into_iter()
+        .find(|&change| {
+            let (mark, style) = (change_mark(change, look), change_colour(change, look));
+            line.spans
+                .iter()
+                .take(6)
+                .any(|span| span.content == mark && span.style.fg == style.fg)
+        })
+        .unwrap_or(Change::Context)
+}
+
+/// Whether a drawn row opens, after its gutter, with a state mark.
+pub(crate) fn state_marked(line: &Line<'_>, look: Look) -> bool {
+    let marks = look.marks();
+    line.spans.iter().take(5).any(|span| {
+        [marks.done, marks.failed, marks.running, marks.cancelled].contains(&span.content.as_ref())
+    })
 }
 
 /// `runs` with `emphasis` laid over them: the bytes split at every edge so
@@ -2471,6 +2611,12 @@ fn diff_side(
     rows
 }
 
+/// The cells each side of a split diff gets in `room`.
+fn split_cells(room: usize) -> (usize, usize) {
+    let half = room.saturating_sub(DIVIDER_CELLS);
+    (half / 2, half - half / 2)
+}
+
 /// An edit's diff, numbered: unified on a narrow call, side by side once the
 /// call's text area reaches [`SPLIT_MIN`] cells. Every row opens with
 /// `lead`. Lines a hunk skips read as a count across the diff. A preview
@@ -2513,8 +2659,7 @@ fn diff_view(
     };
     let mut lines = Vec::new();
     if width >= SPLIT_MIN {
-        let half = room.saturating_sub(DIVIDER_CELLS);
-        let (left_cells, right_cells) = (half / 2, half - half / 2);
+        let (left_cells, right_cells) = split_cells(room);
         let (mut old, mut new) = (Carry::default(), Carry::default());
         let split = diff::split(&rows);
         for (at, row) in split.iter().enumerate() {
@@ -2594,6 +2739,16 @@ fn diff_view(
     (lines, cut || folded > 0)
 }
 
+/// Digits the numbers of `total` lines from `first` take, as many as
+/// [`code_view`] draws of them.
+fn code_digits(first: usize, total: usize, detail: Detail, limit: usize) -> usize {
+    let kept = match detail {
+        Detail::Full => total.min(EXPANDED_ROWS),
+        Detail::Preview => cards::shown(total, limit),
+    };
+    (first + kept.max(1) - 1).to_string().len()
+}
+
 /// Lines of code, each numbered from `first` with `change`'s mark, if it
 /// has one, and coloured as `lang`, unified at any width. Each line opens with `lead`;
 /// a preview draws the first `limit` lines, each cut at
@@ -2618,7 +2773,7 @@ fn code_view(
     } else {
         cards::shown(code.len(), limit)
     };
-    let digits = (first + kept.max(1) - 1).to_string().len();
+    let digits = code_digits(first, code.len(), detail, limit);
     // Context marks nothing, so its column is left out and the count sits
     // under the code; a change's count sits under its mark.
     let marked = change != Change::Context;
@@ -4251,7 +4406,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.starts_with("╭─ {} codemode  13 calls"))
+                .any(|l| l.starts_with("╭─ {} codemode ──") && l.contains("─ 13 calls"))
         );
         // Its calls and every other call keep their state marks.
         assert!(lines.iter().any(|l| l.starts_with("│    ✓ read")));
@@ -4574,14 +4729,13 @@ mod tests {
             ]
         );
         assert!(lines.iter().all(|l| l.width() == 18));
-        // On a wide screen, the box still ends at its content, with the
-        // same gap.
+        // On a wide screen the box ends where every other call's does.
         assert_eq!(
             text(&present(&rows, 0, 100, look)),
             [
-                "╭─ ✓ Bash: x ────────────────╮",
-                "│    0123456789abcdefghij    │",
-                "╰────────────────────────────╯"
+                format!("╭─ ✓ Bash: x {}╮", "─".repeat(84)),
+                format!("│    0123456789abcdefghij{}│", " ".repeat(72)),
+                format!("╰{}╯", "─".repeat(96)),
             ]
         );
     }
@@ -4661,10 +4815,10 @@ mod tests {
         assert_eq!(
             text(&lines),
             [
-                "╭─ ✓ Bash: echo \"a long ─╮",
-                "│          quoted        │",
-                "│          string\"       │",
-                "╰────────────────────────╯"
+                "╭─ ✓ Bash: echo \"a long ───╮",
+                "│          quoted          │",
+                "│          string\"         │",
+                "╰──────────────────────────╯"
             ]
         );
         let lime = Some(Color::Rgb(0xbe, 0xf2, 0x64));
@@ -5088,7 +5242,7 @@ mod tests {
             text(&lines),
             [
                 "",
-                "╭─ ✓ Edit: src/parser.ts  +1 -1 ─────────────────────────────────────────────╮",
+                "╭─ ✓ Edit: src/parser.ts ──────────────────────────────────────────── +1 -1 ─╮",
                 "│       ⋯ 40 unmodified lines                                                │",
                 "│    41     const fields = split(line);                                      │",
                 "│    42 ▎   if (quote) fields.push(rest);                                    │",

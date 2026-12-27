@@ -40,23 +40,25 @@ pub struct Fixture {
     tasks: Samples,
 }
 
-/// The sample tasks as last reported, and when: a "running" shell's time
-/// goes on from then, as the view's clock for it does.
+/// The sample tasks as last reported, and when each kind was: a "running"
+/// one's time goes on from then, as the view's clock for it does.
 #[derive(Debug, Default)]
 struct Samples {
     agents: Vec<Agent>,
+    agents_at: Duration,
     jobs: Vec<BackgroundJob>,
     at: Duration,
 }
 
 impl Samples {
     fn new(at: Duration) -> Self {
-        let agent = |id: &str, name: &str, state, detail: Option<&str>| Agent {
+        let agent = |id: &str, name: &str, state, seconds, detail: Option<&str>| Agent {
             id: id.into(),
             name: name.into(),
             state,
             route: None,
             detail: detail.map(str::to_owned),
+            elapsed: Some(Duration::from_secs(seconds)),
             file: None,
         };
         let shell = |id: &str, command: &str, state, seconds, more: &str| BackgroundJob {
@@ -74,18 +76,21 @@ impl Samples {
                     "sample-reviewer",
                     "Sample reviewer",
                     AgentState::Idle(Some(Ended::Completed)),
+                    95,
                     Some("A sample that shows a finished agent; no model ran."),
                 ),
                 agent(
                     "sample-tester",
                     "Sample tester",
                     AgentState::Saved(Some(Ended::Failed)),
+                    18,
                     Some("A sample that shows a failed agent; no model ran."),
                 ),
                 agent(
                     "sample-explorer",
                     "Sample explorer",
                     AgentState::Working,
+                    34,
                     Some("A sample that shows an agent at work; no model runs."),
                 ),
             ],
@@ -105,6 +110,7 @@ impl Samples {
                     "It shows as running until x stops it.\n",
                 ),
             ],
+            agents_at: at,
             at,
         }
     }
@@ -160,19 +166,25 @@ impl Fixture {
         vec![RuntimeUpdate::Jobs(tasks.jobs.clone())]
     }
 
-    /// Stops the sample agent `id` while it shows as working.
-    pub fn stop_agent(&mut self, id: &str) -> Vec<RuntimeUpdate> {
-        let Some(agent) = self
-            .tasks
+    /// Stops the sample agent `id` while it shows as working: its time stops
+    /// where the view's clock had it.
+    pub fn stop_agent(&mut self, id: &str, now: Duration) -> Vec<RuntimeUpdate> {
+        let tasks = &mut self.tasks;
+        let ran = now.saturating_sub(tasks.agents_at);
+        let Some(agent) = tasks
             .agents
             .iter_mut()
             .find(|agent| agent.id == id && agent.state == AgentState::Working)
         else {
             return Vec::new();
         };
+        // The one sample at work, so no other clock needs the new report's
+        // time.
+        agent.elapsed = agent.elapsed.map(|elapsed| elapsed + ran);
         agent.state = AgentState::Idle(Some(Ended::Stopped));
         agent.detail = Some("A sample stopped before it ended; no model ran.".into());
-        vec![RuntimeUpdate::Agents(self.tasks.agents.clone())]
+        tasks.agents_at = now;
+        vec![RuntimeUpdate::Agents(tasks.agents.clone())]
     }
 
     /// Takes a prompt. A follow-up starts a turn; a steer waits for the
@@ -589,7 +601,7 @@ mod tests {
         assert!(jobs.iter().all(|job| job.output.starts_with(SAMPLE_OUTPUT)));
         // Only what shows as running stops.
         assert_eq!(f.stop_job("bash-1", LONG), []);
-        assert_eq!(f.stop_agent("sample-reviewer"), []);
+        assert_eq!(f.stop_agent("sample-reviewer", LONG), []);
         let [RuntimeUpdate::Jobs(jobs)] = &f.stop_job("bash-2", Duration::from_secs(4))[..] else {
             panic!("no report");
         };
@@ -597,11 +609,14 @@ mod tests {
         assert_eq!(dev.state, JobState::Killed(None));
         assert_eq!(dev.elapsed, Duration::from_secs(75));
         assert_eq!(f.stop_job("bash-2", LONG), [], "already stopped");
-        let [RuntimeUpdate::Agents(agents)] = &f.stop_agent("sample-explorer")[..] else {
+        let [RuntimeUpdate::Agents(agents)] =
+            &f.stop_agent("sample-explorer", Duration::from_secs(4))[..]
+        else {
             panic!("no report");
         };
         assert!(agents.iter().any(|agent| agent.id == "sample-explorer"
-            && agent.state == AgentState::Idle(Some(Ended::Stopped))));
+            && agent.state == AgentState::Idle(Some(Ended::Stopped))
+            && agent.elapsed == Some(Duration::from_secs(37))));
     }
 
     #[test]

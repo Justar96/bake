@@ -94,7 +94,9 @@ impl FixturePort {
                         // Its sample tasks stop as a runtime's would, though
                         // none of them runs.
                         Some(Request::StopJob(id)) => updates.extend(fixture.stop_job(&id, now)),
-                        Some(Request::StopAgent(id)) => updates.extend(fixture.stop_agent(&id)),
+                        Some(Request::StopAgent(id)) => {
+                            updates.extend(fixture.stop_agent(&id, now))
+                        }
                         // The fixture asks for no approval, opens no dialog,
                         // has no model, and spawns no agents.
                         Some(

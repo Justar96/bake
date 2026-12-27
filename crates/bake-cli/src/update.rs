@@ -242,7 +242,7 @@ pub fn startup_check(home: &Path) -> Option<bake_tui::UpdateCheck> {
             }
         };
         let latest = latest_release(&cache, SystemTime::now(), fetch).await?;
-        update_notice(&latest, &installed)
+        newer_release(&latest, &installed)
     }))
 }
 
@@ -293,13 +293,11 @@ fn remember(cache: &Path, latest: &str, now: u64) {
     }
 }
 
-/// The notice for `latest` when it is newer than `installed`.
-fn update_notice(latest: &str, installed: &str) -> Option<bake_tui::Notice> {
-    (compare_versions(latest, installed) == Ordering::Greater).then(|| bake_tui::Notice {
-        tag: "update".to_owned(),
-        text: format!(
-            "Bake {latest} is available; this install runs {installed}. Run 'bake update' to install it."
-        ),
+/// `latest` when it is newer than `installed`.
+fn newer_release(latest: &str, installed: &str) -> Option<bake_tui::AvailableUpdate> {
+    (compare_versions(latest, installed) == Ordering::Greater).then(|| bake_tui::AvailableUpdate {
+        latest: latest.to_owned(),
+        installed: installed.to_owned(),
     })
 }
 
@@ -495,16 +493,15 @@ mod tests {
     #[test]
     fn a_startup_notice_names_only_a_newer_release() {
         assert_eq!(
-            update_notice("0.4.3", "0.4.2"),
-            Some(bake_tui::Notice {
-                tag: "update".to_owned(),
-                text: "Bake 0.4.3 is available; this install runs 0.4.2. Run 'bake update' to install it."
-                    .to_owned(),
+            newer_release("0.4.3", "0.4.2"),
+            Some(bake_tui::AvailableUpdate {
+                latest: "0.4.3".to_owned(),
+                installed: "0.4.2".to_owned(),
             })
         );
-        assert_eq!(update_notice("0.4.2", "0.4.2"), None);
-        assert_eq!(update_notice("0.4.1", "0.4.2"), None);
-        assert_eq!(update_notice("0.5.0-rc.1", "0.5.0"), None);
+        assert_eq!(newer_release("0.4.2", "0.4.2"), None);
+        assert_eq!(newer_release("0.4.1", "0.4.2"), None);
+        assert_eq!(newer_release("0.5.0-rc.1", "0.5.0"), None);
     }
 
     #[test]

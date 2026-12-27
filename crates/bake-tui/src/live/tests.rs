@@ -1239,6 +1239,75 @@ fn an_approval_shows_the_call_and_allows_only_that_call_once() {
     assert!(broker.is_closed());
 }
 
+// Bake: an approval answered with full access switches the session in the
+// middle of its turn, and the status line says so while the turn still runs.
+#[test]
+fn a_full_access_answer_shows_on_the_status_line_during_the_turn() {
+    use bake_coding_agent::permissions::{LivePermission, PresetTable};
+    let project = Project::new("full");
+    let broker = ApprovalBroker::new();
+    let standing = Arc::new(
+        StandingPermissions::new(
+            SandboxMode::ReadOnly,
+            ApprovalPolicy::Ask,
+            "custom",
+            &project.0,
+            None,
+        )
+        .with_full_access_preset(Some("danger-full-access".into())),
+    );
+    let permissions = ToolPermissions::new(
+        Arc::clone(&standing),
+        Arc::new(broker.clone()),
+        Arc::new(UnavailableProvider::new(None)),
+    );
+    let write = Arc::new(create_sandboxed_write_tool_definition(&project.0, &permissions).tool);
+    let gate = Arc::new(Notify::new());
+    let (runtime, faux, mut live) =
+        setup(vec![write, gate_tool(&gate)], Vec::new(), Some("test-key"));
+    live.approvals = Some(broker);
+    live.session.set_permission(LivePermission {
+        table: PresetTable::default(),
+        standing: Arc::clone(&standing),
+        can_ask: true,
+    });
+    let (sender, updates) = std_mpsc::channel();
+    let mut port = LivePort::start(live, move |update| sender.send(update).is_ok());
+    port.begin();
+    let h = Harness {
+        runtime,
+        faux,
+        port: Some(port),
+        updates,
+    };
+    let shows = |update: &RuntimeUpdate, access| matches!(update, RuntimeUpdate::Status(status) if status.access == Some(access));
+    h.until(|update| shows(update, Access::ReadOnly));
+    h.faux.set_responses(vec![
+        escalating_write(&project, "full.txt", "call-1"),
+        faux_assistant_blocks(
+            vec![faux_tool_call("gate", json!({}), Some("call-2"))],
+            StopReason::ToolUse,
+        )
+        .into(),
+        faux_assistant_message("Done.").into(),
+    ]);
+    h.submit(Submission::FollowUp("write".into()));
+    let shown = h.displayed();
+    assert!(shown.full_access);
+    h.answer(shown.generation, ApprovalAnswer::AllowFullAccess);
+    // The gate holds the turn open, so its end is not what sends this.
+    let seen = h.until(|update| shows(update, Access::Full));
+    assert!(
+        !seen
+            .iter()
+            .any(|update| matches!(update, RuntimeUpdate::TurnEnded(_)))
+    );
+    assert_eq!(standing.sandbox(), SandboxMode::DangerFullAccess);
+    gate.notify_one();
+    h.until_turn_end();
+    h.stop();
+}
+
 #[test]
 fn the_never_policy_rejects_without_showing_a_prompt() {
     let project = Project::new("never");
@@ -1417,12 +1486,11 @@ fn the_banner_opens_and_an_update_notice_follows() {
     };
     live.banner = Some(banner.clone());
     live.notes = vec!["Note".into()];
-    let notice = Notice {
-        tag: "update".into(),
-        text: "Bake 9.0.0 is available.".into(),
+    let update = AvailableUpdate {
+        latest: "9.0.0".into(),
+        installed: "0.4.2".into(),
     };
-    let sent = notice.clone();
-    live.update_check = Some(Box::pin(async move { Some(sent) }));
+    live.update_check = Some(Box::pin(async move { Some(update) }));
     assert_eq!(
         live.initial_rows(),
         [Row::Banner(banner), Row::Info("Note".into())]
@@ -1437,7 +1505,15 @@ fn the_banner_opens_and_an_update_notice_follows() {
         updates,
     };
     let seen = harness.until(|update| matches!(update, RuntimeUpdate::Commit(_)));
-    assert_eq!(committed(&seen), [Row::Notice(notice)]);
+    assert!(seen.contains(&RuntimeUpdate::UpdateAvailable("9.0.0".into())));
+    assert_eq!(
+        committed(&seen),
+        [Row::Notice(Notice {
+            tag: "update".into(),
+            text: "Bake 9.0.0 is out; you have 0.4.2. Run `bake update`, then start Bake again."
+                .into(),
+        })]
+    );
 
     harness.stop();
 }
@@ -1454,7 +1530,7 @@ fn offline_skips_the_update_check_and_stopping_aborts_one_that_waits() {
         live.offline = offline;
         live.update_check = Some(Box::pin(async move {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::future::pending::<Option<Notice>>().await
+            std::future::pending::<Option<AvailableUpdate>>().await
         }));
         let (sender, updates) = std_mpsc::channel();
         let mut port = LivePort::start(live, move |update| sender.send(update).is_ok());

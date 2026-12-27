@@ -2357,13 +2357,10 @@ mod tests {
         );
         assert!(drawn.contains("escalate sandbox to workspace-write: create notes.txt"));
         assert!(drawn.contains("path: notes.txt") && drawn.contains("content: hello"));
-        assert!(
-            drawn.contains("Preparing approval… · Esc cancels"),
-            "{drawn}"
-        );
+        assert!(drawn.contains("Preparing… · Esc cancel"), "{drawn}");
         let armed = &screen.screens[2];
         assert!(
-            armed.contains("↑↓ choose · Enter confirms · Esc cancels"),
+            armed.contains("↑↓ move · Enter select · Esc cancel"),
             "{armed}"
         );
         assert!(screen.screens[3].contains(CONFIRM_LINE));
@@ -2446,7 +2443,7 @@ mod tests {
         );
         // Shrunk: the title alone, without its detail or keys.
         assert!(
-            !screen.screens[3].contains("Enter confirms"),
+            !screen.screens[3].contains("Enter select"),
             "{}",
             screen.screens[3]
         );

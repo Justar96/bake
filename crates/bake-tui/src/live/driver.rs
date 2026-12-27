@@ -64,7 +64,9 @@ impl Driver {
         if let Some(check) = self.update_check.take().filter(|_| !self.offline) {
             let send = Arc::clone(&self.send);
             self.update = Some(tokio::spawn(async move {
-                if let Some(notice) = check.await {
+                if let Some(update) = check.await {
+                    let notice = Notice::update(&update.latest, &update.installed);
+                    send(RuntimeUpdate::UpdateAvailable(update.latest));
                     send(RuntimeUpdate::Commit(vec![Row::Notice(notice)]));
                 }
             }));
@@ -160,7 +162,10 @@ impl Driver {
                     }
                 }
                 Next::McpChanged => self.publish_mcp(),
-                Next::Background => self.publish_background(),
+                Next::Background => {
+                    self.publish_background();
+                    self.refresh_access();
+                }
                 Next::Status => self.refresh_status(),
                 Next::Request(None) => break,
                 Next::Request(Some(request)) => self.request(request, &mut running).await,
