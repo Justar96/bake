@@ -87,7 +87,14 @@ impl fmt::Display for JsonRpcError {
 #[derive(Debug)]
 pub(crate) enum Incoming {
     /// A response to a request the client sent.
-    Response { id: Value, outcome: Outcome },
+    Response {
+        id: Value,
+        outcome: Outcome,
+        /// Whether this error response was synthesized locally by the
+        /// transport (for example, an HTTP redirect, 5xx, or network error)
+        /// rather than sent by the server as a JSON-RPC error.
+        transport_error: bool,
+    },
     /// A JSON-RPC error with a null id: the server could not read a message.
     ErrorWithoutId(JsonRpcError),
     /// A request from the server.
@@ -173,11 +180,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Incoming, Malformed> {
         },
         (None, None) => Outcome::Invalid("the response has neither \"result\" nor \"error\""),
     };
+    let transport_error = object.get("_bakeTransportError").and_then(Value::as_bool) == Some(true);
     match (id, outcome) {
         (Value::Null, Outcome::Error(error)) => Ok(Incoming::ErrorWithoutId(error)),
-        (id @ (Value::Number(_) | Value::String(_)), outcome) => {
-            Ok(Incoming::Response { id, outcome })
-        }
+        (id @ (Value::Number(_) | Value::String(_)), outcome) => Ok(Incoming::Response {
+            id,
+            outcome,
+            transport_error,
+        }),
         _ => Err(Malformed::Shape("response id is not a string or number")),
     }
 }

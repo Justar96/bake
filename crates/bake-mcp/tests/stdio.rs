@@ -43,7 +43,7 @@ use bake_mcp::stdio::{
 };
 use bake_mcp::{
     ClientEvent, ClientOptions, CloseReason, ConnectError, Diagnostic, Implementation, McpClient,
-    RequestError,
+    ProtocolMode, ProtocolVersion, RequestError,
 };
 use serde_json::{Value, json};
 
@@ -148,6 +148,48 @@ fn fixture_main(mode: &str) {
             continue;
         };
         if mode == "stall" {
+            continue;
+        }
+        if mode == "stateless-exit" {
+            if method == "initialize" {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                            "data": {"supported": ["2026-07-28"]}
+                        }
+                    })
+                );
+                let _ = out.flush();
+                std::process::exit(0);
+            }
+            let result = match method {
+                "server/discover" => json!({
+                    "supportedVersions": ["2026-07-28"],
+                    "capabilities": {"tools": {}},
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": {
+                            "name": "stdio-stateless",
+                            "version": "1.0.0"
+                        }
+                    }
+                }),
+                "tools/list" => {
+                    json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]})
+                }
+                _ => json!({}),
+            };
+            let _ = writeln!(
+                out,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
+            );
+            let _ = out.flush();
             continue;
         }
         let result = match method {
@@ -1077,6 +1119,30 @@ enum Outcome {
     Panicked,
 }
 
+async fn a_stateless_stdio_server_that_exits_on_initialize_connects_on_stateless_retry() {
+    // First attempt in Auto mode: the server rejects `initialize` and exits,
+    // yielding `ConnectError::InitializeRejected`.
+    let mut spawned = spawn(fixture("stateless-exit"), options()).await;
+    let error = spawned.connecting.initialize().await.unwrap_err();
+    assert!(error.is_initialize_rejected(), "{error:?}");
+    let _ = spawned.process.shutdown().await;
+
+    // Second attempt pinned directly to `ProtocolMode::Stateless`: succeeds.
+    let mut opts = options();
+    opts.client.protocol = ProtocolMode::Stateless;
+    let mut spawned = spawn(fixture("stateless-exit"), opts).await;
+    let (client, _events) = spawned.connecting.initialize().await.unwrap();
+    assert!(client.is_stateless());
+    assert_eq!(client.server().protocol_version, ProtocolVersion::STATELESS);
+    assert_eq!(client.server().server_info.name, "stdio-stateless");
+    let tools = client.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name(), "echo");
+    client.shutdown().await;
+    let report = spawned.process.shutdown().await.unwrap();
+    assert_eq!(report.stop, Stop::Exited);
+}
+
 #[path = "../../../test-support/harness.rs"]
 mod harness;
 
@@ -1106,6 +1172,7 @@ fn main() {
         dropping_the_owners_kills_the_tree_without_waiting,
         descendants_of_a_server_that_exits_by_itself_are_killed,
         an_incomplete_shutdown_keeps_everything_and_resumes,
+        a_stateless_stdio_server_that_exits_on_initialize_connects_on_stateless_retry,
     ];
     #[cfg(unix)]
     tests.extend(tests![

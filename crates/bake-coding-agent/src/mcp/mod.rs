@@ -2,9 +2,12 @@
 //!
 //! Adapted from Pi v1.3.0's MCP integration (`src/extensions/mcp/index.ts`,
 //! `runtime.ts`, `tools.ts`, `config.ts`, and `src/core/mcp-servers.ts`; MIT,
-//! see the crate `NOTICE`) over `bake-mcp`'s client and stdio owner, with
-//! Bake's own contracts: public tool names ([`names`]), the sandbox, and the session's
-//! [`WorkGate`].
+//! see the crate `NOTICE`) with Pi v1.12.0
+//! (`145f6b3a1f9239e82e587ad60a17290227ae1b55`) updates from
+//! `packages/mcp/src/input-schema.ts` (`isMcpInputSchemaDeclarable`) and
+//! `packages/mcp/src/naming.ts` (`mcpServerSummary`), over `bake-mcp`'s client
+//! and stdio owner, with Bake's own contracts: public tool names ([`names`]),
+//! the sandbox, and the session's [`WorkGate`].
 //!
 //! `bake` reads its servers from `$BAKE_HOME/mcp.json` once the file
 //! passes [`home`]'s owner rules, and starts them for every session it
@@ -106,7 +109,7 @@
 //! Not implemented: OAuth, reconnecting a closed stdio
 //! server (its tools are withdrawn instead), resource subscriptions,
 //! prompts, the
-//! `codemode`, `codemode-deferred`, and `deferred` exposures and tool search,
+//! `codemode-deferred` and `deferred` exposures and tool search,
 //! progress updates, the `/mcp` command, and the server log file.
 
 pub mod config;
@@ -120,6 +123,7 @@ pub mod resources;
 mod server;
 pub(crate) mod tools;
 
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -132,8 +136,8 @@ use tokio::sync::{Notify, watch};
 use tools::Caller;
 
 pub use config::{
-    MCP_CONFIG_FILE, McpConfig, McpExposure, McpHttpConfig, McpServerEntry, McpServerSettings,
-    McpStdioConfig, McpTransportConfig, load_mcp_config, parse_mcp_config,
+    MCP_CONFIG_FILE, McpConfig, McpExposure, McpHttpConfig, McpProtocolMode, McpServerEntry,
+    McpServerSettings, McpStdioConfig, McpTransportConfig, load_mcp_config, parse_mcp_config,
 };
 pub use egress::HostResolver;
 pub use home::load_home_mcp_config;
@@ -142,7 +146,10 @@ pub use resources::{
     LIST_MCP_RESOURCE_TEMPLATES_TOOL, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL,
     RESOURCE_TOOL_NAMES,
 };
-pub use tools::{MAX_DECLARATION_BYTES, MAX_TOOLS_PER_SERVER, MCP_OUTPUT_MAX_BYTES};
+pub use tools::{
+    MAX_DECLARATION_BYTES, MAX_TOOLS_PER_SERVER, MCP_OUTPUT_MAX_BYTES,
+    is_mcp_input_schema_declarable,
+};
 
 /// The name of the system prompt section that lists the session's connected
 /// MCP servers, Pi's `MCP_SERVERS_SECTION`.
@@ -368,10 +375,49 @@ pub struct McpServerStatus {
     pub state: McpServerState,
 }
 
+/// Read-only inspection snapshot of one configured MCP server, for `/mcp` and
+/// diagnostics. Never carries credentials, headers, env values, or raw stderr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerReport {
+    /// The configured server name.
+    pub name: String,
+    /// Current lifecycle state.
+    pub state: McpServerState,
+    /// Transport kind (`"stdio"` or `"http"`).
+    pub transport: &'static str,
+    /// Configured protocol mode (`Auto` or `Stateless2026_07_28`).
+    pub configured_protocol: McpProtocolMode,
+    /// Negotiated protocol version while connected (e.g. `"2026-07-28"` or `"2025-11-25"`).
+    pub protocol_version: Option<String>,
+    /// Configured default exposure (`Direct`, `Codemode`, or `Hidden`).
+    pub exposure: McpExposure,
+    /// Whether the server's `readOnlyHint` annotations are trusted.
+    pub trust_read_only: bool,
+    /// Number of currently published tools declared directly to the model (after filter).
+    pub direct_tools: usize,
+    /// Number of currently published tools reachable only through `codemode` (after filter).
+    pub codemode_only_tools: usize,
+    /// Whether the connected server offers MCP resources.
+    pub has_resources: bool,
+    /// Server tool names demoted from `direct` to `codemode` in the current generation
+    /// because their input schemas are not declarable to LLM providers.
+    pub non_declarable_tools: Vec<String>,
+}
+
 struct Slot {
     entry: McpServerEntry,
     state: McpServerState,
+    /// Negotiated MCP protocol version while connected.
+    protocol_version: Option<String>,
     tools: Vec<Arc<AgentTool>>,
+    /// Public names of tools in `tools` that are reachable only from
+    /// `codemode` scripts (either configured `McpExposure::Codemode`, or a
+    /// `Direct` tool demoted because its input schema is not declarable).
+    codemode_only_tools: HashSet<String>,
+    /// Server tool names demoted from `direct` to `codemode` in the current
+    /// generation because their input schema is not declarable
+    /// ([`is_mcp_input_schema_declarable`]).
+    non_declarable_tools: Vec<String>,
     /// The connected server's `instructions`, trimmed and bounded.
     instructions: Option<String>,
     /// What the resource tools reach this server through, set while it is
@@ -451,7 +497,10 @@ impl McpServers {
                 } else {
                     McpServerState::Disabled
                 },
+                protocol_version: None,
                 tools: Vec::new(),
+                codemode_only_tools: HashSet::new(),
+                non_declarable_tools: Vec::new(),
                 instructions: None,
                 resources: None,
             })
@@ -609,10 +658,86 @@ impl McpServers {
         render_servers_section(&listed)
     }
 
-    /// The public names of the tools published now that the filter allows:
-    /// those the next prompt declares.
+    /// Whether the published tool `public_tool_name` is reachable only from
+    /// `codemode` scripts (either configured `McpExposure::Codemode`, or a
+    /// `Direct` tool demoted because its input schema is not declarable).
+    pub fn is_codemode_only(&self, public_tool_name: &str) -> bool {
+        self.slots()
+            .servers
+            .iter()
+            .any(|slot| slot.codemode_only_tools.contains(public_tool_name))
+    }
+
+    /// Read-only inspection snapshots for every configured server, in
+    /// configuration order.
+    pub fn reports(&self) -> Vec<McpServerReport> {
+        let registry = self.slots();
+        registry
+            .servers
+            .iter()
+            .map(|slot| {
+                let mut direct_tools = 0usize;
+                let mut codemode_only_tools = 0usize;
+                for tool in &slot.tools {
+                    if !self.shared.filter.allows(&tool.name) {
+                        continue;
+                    }
+                    if slot.codemode_only_tools.contains(&tool.name) {
+                        codemode_only_tools += 1;
+                    } else {
+                        direct_tools += 1;
+                    }
+                }
+                let transport = match slot.entry.transport {
+                    McpTransportConfig::Stdio(_) => "stdio",
+                    McpTransportConfig::Http(_) => "http",
+                };
+                McpServerReport {
+                    name: slot.entry.name.clone(),
+                    state: slot.state.clone(),
+                    transport,
+                    configured_protocol: slot.entry.settings.protocol,
+                    protocol_version: slot.protocol_version.clone(),
+                    exposure: slot.entry.settings.exposure,
+                    trust_read_only: slot.entry.settings.trust_read_only,
+                    direct_tools,
+                    codemode_only_tools,
+                    has_resources: slot.resources.is_some(),
+                    non_declarable_tools: slot.non_declarable_tools.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Connected servers that had `direct` tools demoted to `codemode`-only in
+    /// their current generation because their input schemas are not declarable
+    /// to LLM providers ([`is_mcp_input_schema_declarable`]), in configuration
+    /// order.
+    pub fn non_declarable_tools(&self) -> Vec<(String, Vec<String>)> {
+        self.slots()
+            .servers
+            .iter()
+            .filter(|slot| !slot.non_declarable_tools.is_empty())
+            .map(|slot| (slot.entry.name.clone(), slot.non_declarable_tools.clone()))
+            .collect()
+    }
+
+    /// The public names of the tools published now that the filter allows and
+    /// that are directly declared (excluding `codemode`-only tools).
     pub fn declared_tool_names(&self) -> Vec<String> {
-        self.tools().iter().map(|tool| tool.name.clone()).collect()
+        let registry = self.slots();
+        registry
+            .servers
+            .iter()
+            .flat_map(|slot| {
+                slot.tools
+                    .iter()
+                    .filter(|tool| !slot.codemode_only_tools.contains(&tool.name))
+            })
+            .chain(registry.resource_tools.iter())
+            .filter(|tool| self.shared.filter.allows(&tool.name))
+            .map(|tool| tool.name.clone())
+            .collect()
     }
 
     pub(crate) fn entry(&self, index: usize) -> Option<McpServerEntry> {
@@ -631,9 +756,10 @@ impl McpServers {
             let mut registry = self.slots();
             if let Some(slot) = registry.servers.get_mut(index) {
                 slot.state = state;
-                // Only a connected server's resources are reachable.
+                // Only a connected server's resources and protocol apply.
                 if !matches!(slot.state, McpServerState::Connected { .. }) {
                     slot.resources = None;
+                    slot.protocol_version = None;
                 }
             }
             self.sync_resource_tools(&mut registry);
@@ -641,9 +767,20 @@ impl McpServers {
         self.changed();
     }
 
+    pub(crate) fn set_protocol_version(&self, index: usize, version: Option<String>) {
+        {
+            let mut registry = self.slots();
+            if let Some(slot) = registry.servers.get_mut(index) {
+                slot.protocol_version = version;
+            }
+        }
+        self.changed();
+    }
+
     /// Publishes the first generation with its instructions and resource
     /// caller under one lock. A startup waiter that sees `Connected` must
     /// also see every tool and instruction that connection offers.
+    #[cfg(test)]
     pub(crate) fn publish_connection(
         &self,
         index: usize,
@@ -652,35 +789,89 @@ impl McpServers {
         instructions: Option<&str>,
         resources: Option<Arc<Caller>>,
     ) -> Result<(), String> {
-        self.publish_with(index, tools, |slot, count| {
-            slot.state = state(count);
-            slot.instructions = instructions
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(|text| cut_bytes(text, MAX_SERVER_INSTRUCTIONS_BYTES).to_owned());
-            slot.resources = resources.filter(|_| {
-                slot.entry.settings.exposure != McpExposure::Hidden
-                    && matches!(slot.state, McpServerState::Connected { .. })
-            });
-        })
+        self.publish_connection_listed(
+            index,
+            tools,
+            HashSet::new(),
+            Vec::new(),
+            state,
+            instructions,
+            resources,
+        )
+    }
+
+    /// Publishes the first generation with its `codemode`-only tool set,
+    /// demoted non-declarable tool names, instructions, and resource caller
+    /// under one lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_connection_listed(
+        &self,
+        index: usize,
+        tools: Vec<Arc<AgentTool>>,
+        codemode_only: HashSet<String>,
+        non_declarable: Vec<String>,
+        state: impl FnOnce(usize) -> McpServerState,
+        instructions: Option<&str>,
+        resources: Option<Arc<Caller>>,
+    ) -> Result<(), String> {
+        self.publish_with(
+            index,
+            tools,
+            codemode_only,
+            non_declarable,
+            |slot, count| {
+                slot.state = state(count);
+                slot.instructions = instructions
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| cut_bytes(text, MAX_SERVER_INSTRUCTIONS_BYTES).to_owned());
+                slot.resources = resources.filter(|_| {
+                    slot.entry.settings.exposure != McpExposure::Hidden
+                        && matches!(slot.state, McpServerState::Connected { .. })
+                });
+            },
+        )
     }
 
     /// Replaces server `index`'s tools with `tools` as one generation, or
     /// refuses them all when a name is reserved or published by another
     /// server; the earlier generation then stays.
+    #[cfg(test)]
     pub(crate) fn publish(
         &self,
         index: usize,
         tools: Vec<Arc<AgentTool>>,
         state: impl FnOnce(usize) -> McpServerState,
     ) -> Result<(), String> {
-        self.publish_with(index, tools, |slot, count| slot.state = state(count))
+        self.publish_listed(index, tools, HashSet::new(), Vec::new(), state)
+    }
+
+    /// Replaces server `index`'s tools, `codemode`-only tool set, and demoted
+    /// non-declarable tool names as one generation, or refuses them all on
+    /// name clash.
+    pub(crate) fn publish_listed(
+        &self,
+        index: usize,
+        tools: Vec<Arc<AgentTool>>,
+        codemode_only: HashSet<String>,
+        non_declarable: Vec<String>,
+        state: impl FnOnce(usize) -> McpServerState,
+    ) -> Result<(), String> {
+        self.publish_with(
+            index,
+            tools,
+            codemode_only,
+            non_declarable,
+            |slot, count| slot.state = state(count),
+        )
     }
 
     fn publish_with(
         &self,
         index: usize,
         tools: Vec<Arc<AgentTool>>,
+        codemode_only: HashSet<String>,
+        non_declarable: Vec<String>,
         update: impl FnOnce(&mut Slot, usize),
     ) -> Result<(), String> {
         {
@@ -706,6 +897,8 @@ impl McpServers {
             };
             update(slot, tools.len());
             slot.tools = tools;
+            slot.codemode_only_tools = codemode_only;
+            slot.non_declarable_tools = non_declarable;
             self.sync_resource_tools(&mut registry);
         }
         self.changed();
@@ -719,6 +912,9 @@ impl McpServers {
             let mut registry = self.slots();
             if let Some(slot) = registry.servers.get_mut(index) {
                 slot.tools.clear();
+                slot.codemode_only_tools.clear();
+                slot.non_declarable_tools.clear();
+                slot.protocol_version = None;
                 slot.instructions = None;
                 slot.resources = None;
                 slot.state = state;
@@ -786,21 +982,43 @@ fn cut_bytes(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-/// Pi's `serverSummary`: the first line of the configured description, else
-/// of the server's instructions, [neutralized](neutralize_markup) before it
-/// reaches the section's own markup.
-fn server_summary(slot: &Slot) -> Option<String> {
-    let configured = slot
-        .entry
-        .settings
-        .description
-        .as_deref()
+/// Pi v1.12.0's `mcpServerSummary` (`packages/mcp/src/naming.ts`,
+/// `145f6b3a1f9239e82e587ad60a17290227ae1b55`): the first non-empty,
+/// non-heading line of `description`, else of `instructions`, with Bake's
+/// [markup neutralization](neutralize_markup). Heading lines ending in `:`
+/// (such as `"Azure MCP server usage rules:"`) are skipped when a line
+/// follows, falling back to the first non-empty line when every line is a
+/// heading.
+fn mcp_server_summary(description: Option<&str>, instructions: Option<&str>) -> Option<String> {
+    let text = description
         .map(str::trim)
-        .filter(|description| !description.is_empty());
-    let text = configured.or(slot.instructions.as_deref())?;
-    let first = neutralize_markup(text.lines().next().unwrap_or_default());
-    let first = first.trim();
-    (!first.is_empty()).then(|| first.to_owned())
+        .filter(|text| !text.is_empty())
+        .or_else(|| instructions.map(str::trim).filter(|text| !text.is_empty()))?;
+    let mut fallback: Option<String> = None;
+    for line in text.lines() {
+        let cleaned = neutralize_markup(line);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.ends_with(':') {
+            return Some(trimmed.to_owned());
+        }
+        if fallback.is_none() {
+            fallback = Some(trimmed.to_owned());
+        }
+    }
+    fallback
+}
+
+/// Pi's `serverSummary`: the summary of `slot`'s configured description, else
+/// of its instructions, [neutralized](neutralize_markup) before it reaches
+/// the section's own markup.
+fn server_summary(slot: &Slot) -> Option<String> {
+    mcp_server_summary(
+        slot.entry.settings.description.as_deref(),
+        slot.instructions.as_deref(),
+    )
 }
 
 /// `text` without the characters that would reach the system prompt's own
@@ -1342,5 +1560,118 @@ mod tests {
         assert_eq!(truncate_chars("abcd", 3), "ab\u{2026}");
         assert_eq!(truncate_chars("ab cd", 4), "ab\u{2026}");
         assert_eq!(truncate_chars("abcd", 1), "");
+    }
+
+    // Ported from Pi v1.12.0 `packages/mcp/test/naming.test.ts` (`mcpServerSummary`).
+    #[test]
+    fn server_summary_skips_blank_lines_and_colon_headings() {
+        assert_eq!(
+            mcp_server_summary(Some(" Docs search.\nMore. "), Some("Ignored.")).as_deref(),
+            Some("Docs search.")
+        );
+        assert_eq!(
+            mcp_server_summary(
+                None,
+                Some("\n  Web search for current information.\nDetails.")
+            )
+            .as_deref(),
+            Some("Web search for current information.")
+        );
+        assert_eq!(
+            mcp_server_summary(Some("  "), Some("From instructions.")).as_deref(),
+            Some("From instructions.")
+        );
+        assert_eq!(mcp_server_summary(None, None), None);
+        assert_eq!(mcp_server_summary(Some("  \n\t "), Some("\n  ")), None);
+        // Leading heading ending in `:` is skipped for the body line that follows.
+        assert_eq!(
+            mcp_server_summary(
+                None,
+                Some("Azure MCP server usage rules:\n- Use azd for deployments.")
+            )
+            .as_deref(),
+            Some("- Use azd for deployments.")
+        );
+        // Multiple headings and blank lines before the body.
+        assert_eq!(
+            mcp_server_summary(
+                None,
+                Some("\n  Rules:\n\n  Usage notes:  \n\n  Query project issues.\nMore details.")
+            )
+            .as_deref(),
+            Some("Query project issues.")
+        );
+        // CRLF line endings.
+        assert_eq!(
+            mcp_server_summary(None, Some("Heading:\r\n\r\nBody line\r\n")).as_deref(),
+            Some("Body line")
+        );
+        // Fallback when every non-empty line is a heading ending in `:`.
+        assert_eq!(
+            mcp_server_summary(None, Some("Only a heading:")).as_deref(),
+            Some("Only a heading:")
+        );
+        assert_eq!(
+            mcp_server_summary(None, Some("\n  First heading:\n\n  Second heading:\n")).as_deref(),
+            Some("First heading:")
+        );
+        // Leading heading in configured description is also skipped.
+        assert_eq!(
+            mcp_server_summary(
+                Some("Overview:\n\nSearch internal documentation."),
+                Some("Ignored instructions.")
+            )
+            .as_deref(),
+            Some("Search internal documentation.")
+        );
+        // Control-only lines become empty after neutralization and are skipped.
+        assert_eq!(
+            mcp_server_summary(None, Some("\u{202e}\nReal summary.")).as_deref(),
+            Some("Real summary.")
+        );
+    }
+
+    #[test]
+    fn non_declarable_and_codemode_only_tools_are_tracked_and_cleared_on_withdraw() {
+        let servers = McpServers::new(
+            &entries(&["mongo"]),
+            Vec::new(),
+            McpTimings::default(),
+            McpToolFilter::default(),
+            WorkGate::default(),
+        );
+        assert!(servers.non_declarable_tools().is_empty());
+        assert!(!servers.is_codemode_only("mcp__mongo__aggregate"));
+        servers
+            .publish_connection_listed(
+                0,
+                vec![tool("mcp__mongo__find"), tool("mcp__mongo__aggregate")],
+                HashSet::from(["mcp__mongo__aggregate".to_owned()]),
+                vec!["aggregate".into()],
+                connected,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            servers.non_declarable_tools(),
+            vec![("mongo".to_owned(), vec!["aggregate".to_owned()])]
+        );
+        assert!(!servers.is_codemode_only("mcp__mongo__find"));
+        assert!(servers.is_codemode_only("mcp__mongo__aggregate"));
+        // `tools()` returns all callable tools (direct + codemode-only),
+        // while `declared_tool_names()` excludes codemode-only tools.
+        assert_eq!(
+            servers
+                .tools()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mcp__mongo__find", "mcp__mongo__aggregate"]
+        );
+        assert_eq!(servers.declared_tool_names(), ["mcp__mongo__find"]);
+        servers.withdraw(0, McpServerState::Closed);
+        assert!(servers.non_declarable_tools().is_empty());
+        assert!(!servers.is_codemode_only("mcp__mongo__aggregate"));
     }
 }

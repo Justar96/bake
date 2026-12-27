@@ -327,7 +327,7 @@ async fn reports_the_fingerprint_before_any_call_and_the_calls_issued_after_each
     // QuickJS-NG's version, as `engine/PROVENANCE` records it.
     assert_eq!(parts[1], "quickjs 0.17.0");
     // The prelude's hash: Pi v1.5.2's with Bake's changes (`src/prelude.rs`).
-    assert_eq!(parts[2], "prelude 96ceb1aa");
+    assert_eq!(parts[2], "prelude c61d713e");
     assert_eq!(parts[3], "deterministic 1");
     assert_eq!(parts[4], "stack 524288");
     assert_eq!(parts[5], "heap 67108864");

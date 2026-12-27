@@ -2,9 +2,12 @@
 //!
 //! Adapted from Pi v1.3.0 `src/extensions/mcp/config.ts` (`readConfigFile`)
 //! and `src/core/mcp-servers.ts` (`validateMcpServerConfig`,
-//! `getMcpToolExposure`), with Pi's error messages. Bake reads one file the
-//! caller names, such as `$BAKE_HOME/mcp.json`; there is no project file,
-//! so a repository cannot add a server, change one, or run a command.
+//! `getMcpToolExposure`), updated with Pi v1.12.0
+//! (`145f6b3a1f9239e82e587ad60a17290227ae1b55`) `packages/mcp/src/config.ts`
+//! (`protocol`) and `codemode` exposure, with Pi's error messages. Bake reads
+//! one file the caller names, such as `$BAKE_HOME/mcp.json`; there is no
+//! project file, so a repository cannot add a server, change one, or run a
+//! command.
 //!
 //! ```json
 //! {
@@ -18,8 +21,8 @@
 //!
 //! - Server names follow Bake's tool-name contract,
 //!   `[A-Za-z0-9_-]{1,32}`.
-//! - The only exposures are `direct` (the default here; Pi's is
-//!   `codemode`) and `hidden`: Pi's `codemode`, `codemode-deferred`, and
+//! - The supported exposures are `direct` (the default here; Pi's is
+//!   `codemode`), `codemode`, and `hidden`: Pi's `codemode-deferred` and
 //!   `deferred` are not supported yet.
 //! - An environment or header value may reference variables (`$NAME`,
 //!   `${NAME}`), as
@@ -60,8 +63,21 @@ const MAX_TIMEOUT_SECONDS: f64 = 86_400.0;
 pub enum McpExposure {
     /// Declared to the model like the built-in tools.
     Direct,
+    /// Reachable only from `codemode` scripts, not declared directly to the
+    /// model.
+    Codemode,
     /// Listed but neither declared nor callable.
     Hidden,
+}
+
+/// Protocol negotiation mode for an MCP server, Pi v1.12.0's `McpProtocolMode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpProtocolMode {
+    /// Negotiate the latest protocol version (`"auto"`). Default.
+    #[default]
+    Auto,
+    /// Use the stateless `2026-07-28` protocol (`"2026-07-28"`).
+    Stateless2026_07_28,
 }
 
 /// What every server entry may set.
@@ -81,6 +97,8 @@ pub struct McpServerSettings {
     /// tool it hints as read-only runs as a read, beside other reads.
     /// Default: false, which leaves the hint the server's own claim.
     pub trust_read_only: bool,
+    /// `protocol`: `"auto"` or `"2026-07-28"`. Default: [`McpProtocolMode::Auto`].
+    pub protocol: McpProtocolMode,
 }
 
 impl Default for McpServerSettings {
@@ -92,6 +110,7 @@ impl Default for McpServerSettings {
             timeout: Duration::from_secs(60),
             description: None,
             trust_read_only: false,
+            protocol: McpProtocolMode::Auto,
         }
     }
 }
@@ -323,12 +342,13 @@ fn is_server_name(name: &str) -> bool {
 fn exposure(name: &str, field: &str, value: &Value) -> Result<McpExposure, String> {
     match value.as_str() {
         Some("direct") => Ok(McpExposure::Direct),
+        Some("codemode") => Ok(McpExposure::Codemode),
         Some("hidden") => Ok(McpExposure::Hidden),
-        Some(other @ ("codemode" | "codemode-deferred" | "deferred")) => Err(format!(
-            "server \"{name}\": {field} \"{other}\" is not supported yet; use \"direct\" or \"hidden\""
+        Some(other @ ("codemode-deferred" | "deferred")) => Err(format!(
+            "server \"{name}\": {field} \"{other}\" is not supported yet; use \"direct\", \"codemode\", or \"hidden\""
         )),
         _ => Err(format!(
-            "server \"{name}\": {field} must be one of \"direct\", \"hidden\""
+            "server \"{name}\": {field} must be one of \"direct\", \"codemode\", \"hidden\""
         )),
     }
 }
@@ -475,6 +495,17 @@ fn validate_settings(name: &str, object: &Map<String, Value>) -> Result<McpServe
         Some(Value::String(description)) => settings.description = Some(description.clone()),
         Some(_) => return Err(format!("server \"{name}\": description must be a string")),
     }
+    if let Some(value) = object.get("protocol") {
+        settings.protocol = match value.as_str() {
+            Some("auto") => McpProtocolMode::Auto,
+            Some("2026-07-28") => McpProtocolMode::Stateless2026_07_28,
+            _ => {
+                return Err(format!(
+                    "server \"{name}\": protocol must be \"auto\" or \"2026-07-28\""
+                ));
+            }
+        };
+    }
     if let Some(value) = object.get("timeout") {
         let seconds = value.as_f64().filter(|seconds| *seconds > 0.0);
         let Some(seconds) = seconds.filter(|seconds| *seconds <= MAX_TIMEOUT_SECONDS) else {
@@ -616,7 +647,7 @@ mod tests {
             "mcpServers": {
                 "cmd": { "command": "x", "env": { "TOKEN": "!op read secret" } },
                 "header-cmd": { "url": "https://example.com/mcp", "headers": { "Authorization": "!op read secret" } },
-                "code": { "command": "x", "exposure": "codemode" },
+                "code-def": { "command": "x", "exposure": "codemode-deferred" },
                 "deferred": { "command": "x", "toolExposure": { "a": "deferred" } },
                 "long-name-that-is-over-thirty-two-chars": { "command": "x" },
                 "slow": { "command": "x", "timeout": 0 },
@@ -631,14 +662,93 @@ mod tests {
             config.errors
         );
         assert!(config.errors[2].ends_with(
-            "server \"code\": exposure \"codemode\" is not supported yet; use \"direct\" or \"hidden\""
+            "server \"code-def\": exposure \"codemode-deferred\" is not supported yet; use \"direct\", \"codemode\", or \"hidden\""
         ));
         assert!(config.errors[3].contains(
-            "toolExposure \"a\" \"deferred\" is not supported yet; use \"direct\" or \"hidden\""
+            "toolExposure \"a\" \"deferred\" is not supported yet; use \"direct\", \"codemode\", or \"hidden\""
         ));
         assert!(config.errors[4].contains("at most 32"));
         assert!(config.errors[5].contains("timeout must be a positive number"));
         assert!(config.errors[6].contains("timeout must be a positive number"));
+    }
+
+    // Pi v1.12.0: `protocol` accepts `"auto"` or `"2026-07-28"` (default
+    // `"auto"`), refusing non-strings and unknown values.
+    #[test]
+    fn validates_protocol_mode() {
+        let config = parse(json!({
+            "mcpServers": {
+                "omitted": { "command": "x" },
+                "auto": { "command": "x", "protocol": "auto" },
+                "stateless": { "url": "https://example.com/mcp", "protocol": "2026-07-28" },
+                "unknown": { "command": "x", "protocol": "2025-11-25" },
+                "number": { "command": "x", "protocol": 20260728 },
+                "null": { "url": "https://example.com/mcp", "protocol": null },
+            }
+        }));
+        let modes: Vec<(&str, McpProtocolMode)> = config
+            .servers
+            .iter()
+            .map(|server| (server.name.as_str(), server.settings.protocol))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                ("omitted", McpProtocolMode::Auto),
+                ("auto", McpProtocolMode::Auto),
+                ("stateless", McpProtocolMode::Stateless2026_07_28),
+            ]
+        );
+        assert_eq!(
+            config.errors,
+            [
+                "/home/u/.bake/mcp.json: server \"unknown\": protocol must be \"auto\" or \"2026-07-28\"",
+                "/home/u/.bake/mcp.json: server \"number\": protocol must be \"auto\" or \"2026-07-28\"",
+                "/home/u/.bake/mcp.json: server \"null\": protocol must be \"auto\" or \"2026-07-28\"",
+            ]
+        );
+    }
+
+    // Pi v1.12.0: `"exposure": "codemode"` and per-tool `"toolExposure"` with
+    // `"codemode"` are accepted; omitted exposure stays `Direct` in Bake.
+    #[test]
+    fn accepts_codemode_exposure_on_server_and_tools() {
+        let config = parse(json!({
+            "mcpServers": {
+                "defaulted": { "command": "x" },
+                "script-only": {
+                    "command": "x",
+                    "exposure": "codemode",
+                    "toolExposure": {
+                        "ping": "direct",
+                        "secret_*": "hidden",
+                        "batch_*": "codemode",
+                    }
+                },
+                "mixed": {
+                    "url": "https://example.com/mcp",
+                    "exposure": "direct",
+                    "toolExposure": {
+                        "bulk_*": "codemode",
+                    }
+                }
+            }
+        }));
+        assert!(config.errors.is_empty(), "{:?}", config.errors);
+        assert_eq!(config.servers[0].settings.exposure, McpExposure::Direct);
+        let script_only = &config.servers[1].settings;
+        assert_eq!(script_only.exposure, McpExposure::Codemode);
+        assert_eq!(script_only.tool_exposure("ping"), McpExposure::Direct);
+        assert_eq!(script_only.tool_exposure("secret_key"), McpExposure::Hidden);
+        assert_eq!(
+            script_only.tool_exposure("batch_run"),
+            McpExposure::Codemode
+        );
+        assert_eq!(script_only.tool_exposure("other"), McpExposure::Codemode);
+        let mixed = &config.servers[2].settings;
+        assert_eq!(mixed.exposure, McpExposure::Direct);
+        assert_eq!(mixed.tool_exposure("bulk_insert"), McpExposure::Codemode);
+        assert_eq!(mixed.tool_exposure("get"), McpExposure::Direct);
     }
 
     // `timeout` is untrusted JSON: a negative, zero, oversized, or

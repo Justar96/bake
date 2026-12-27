@@ -1,14 +1,21 @@
 //! Path input for the file tools, ported from Pi
 //! `src/core/tools/path-utils.ts` and the parts of `src/utils/paths.ts` it
-//! uses (v1.1.0; see the crate's `NOTICE`).
+//! uses (v1.12.0 `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's
+//! `NOTICE`).
 //!
-//! A tool path has its Unicode spaces turned into spaces and a leading `@`
-//! removed, then `~` expanded and, on Windows, Git Bash and WSL drive paths
-//! converted ([`normalize_path`]); `file://` URLs become paths. The result is
-//! made absolute against the tool's working directory and normalized
-//! lexically, as Node's `path.resolve` does. The read tool also tries the
-//! names macOS gives screenshots ([`resolve_read_path`]).
+//! A tool path has `~` expanded and, on Windows, Git Bash and WSL drive paths
+//! converted ([`normalize_path`]); `file://` URLs become paths, while leading
+//! `@` and Unicode spaces are kept as written (Pi 1.11.0 #12758). The result
+//! is made absolute against the tool's working directory and normalized
+//! lexically, as Node's `path.resolve` does. Tools that open an existing entry
+//! (`read`, `edit`, `ls`, `grep`, `find`) try the path as written first, then
+//! macOS variants (U+202F before AM/PM, NFD, curly apostrophe), then the
+//! plain-space fallback and its variants ([`read_candidates`],
+//! [`resolve_read_candidate`], [`resolve_read_path`]) — varying only the given
+//! spelling, never `cwd`.
 
+use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -23,15 +30,17 @@ fn is_unicode_space(c: char) -> bool {
     )
 }
 
-/// Pi's `expandPath`: Unicode spaces normalized, a leading `@` removed, `~`
-/// and Windows shell paths expanded, and a `file://` URL converted.
-pub fn expand_path(file_path: &str) -> Result<PathBuf, String> {
-    let spaced: String = file_path
-        .chars()
+fn replace_unicode_spaces(path: &str) -> String {
+    path.chars()
         .map(|c| if is_unicode_space(c) { ' ' } else { c })
-        .collect();
-    let stripped = spaced.strip_prefix('@').unwrap_or(&spaced);
-    let normalized = normalize_path(stripped);
+        .collect()
+}
+
+/// Pi's `expandPath`: `~` and Windows shell paths expanded, and a `file://`
+/// URL converted; otherwise as written (leading `@` and Unicode spaces are
+/// preserved).
+pub fn expand_path(file_path: &str) -> Result<PathBuf, String> {
+    let normalized = normalize_path(file_path);
     match normalized.to_str() {
         Some(text) if text.starts_with("file://") => file_url_to_path(text),
         _ => Ok(normalized),
@@ -39,6 +48,7 @@ pub fn expand_path(file_path: &str) -> Result<PathBuf, String> {
 }
 
 /// Pi's `resolveToCwd`: [`expand_path`], then absolute against `cwd`.
+/// Creates paths as written (used by `write`).
 pub fn resolve_to_cwd(file_path: &str, cwd: &Path) -> Result<PathBuf, String> {
     let expanded = expand_path(file_path)?;
     let joined = if expanded.is_absolute() {
@@ -149,30 +159,148 @@ fn curly_quote_variant(path: &str) -> String {
     path.replace('\'', "\u{2019}")
 }
 
-/// Pi's `resolveReadPath`: [`resolve_to_cwd`], or when that does not exist,
-/// the first variant that does: a narrow no-break space before `AM.` or
-/// `PM.`, the NFD form, curly apostrophes, then NFD with curly apostrophes.
-pub fn resolve_read_path(file_path: &str, cwd: &Path) -> Result<PathBuf, String> {
-    let resolved = resolve_to_cwd(file_path, cwd)?;
-    if path_exists(&resolved) {
-        return Ok(resolved);
-    }
-    let Some(text) = resolved.to_str() else {
-        return Ok(resolved);
-    };
-    let nfd = nfd_variant(text);
-    let candidates = [
-        macos_screenshot_variant(text),
-        nfd.clone(),
-        curly_quote_variant(text),
-        curly_quote_variant(&nfd),
-    ];
-    for candidate in candidates {
-        if candidate != text && path_exists(Path::new(&candidate)) {
-            return Ok(PathBuf::from(candidate));
+/// One spelling of a path a tool was given, and where it places (Pi's `PathCandidate`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathCandidate {
+    /// The spelling, relative or absolute as given (the path as written, or one varied from it).
+    pub spelling: String,
+    pub absolute_path: PathBuf,
+}
+
+fn variants(path: &str) -> [String; 5] {
+    let decomposed = nfd_variant(path);
+    [
+        path.to_owned(),
+        macos_screenshot_variant(path),
+        decomposed.clone(),
+        curly_quote_variant(path),
+        curly_quote_variant(&decomposed),
+    ]
+}
+
+fn forms(path: &str) -> [String; 10] {
+    let as_written = variants(path);
+    let plain_spaces = variants(&replace_unicode_spaces(path));
+    let [a0, a1, a2, a3, a4] = as_written;
+    let [b0, b1, b2, b3, b4] = plain_spaces;
+    [a0, a1, a2, a3, a4, b0, b1, b2, b3, b4]
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
-    Ok(resolved)
+    out
+}
+
+fn url_forms(href: &str) -> Vec<String> {
+    let Some(rest) = href.strip_prefix("file://") else {
+        return Vec::new();
+    };
+    let Some(slash) = rest.find('/') else {
+        return Vec::new();
+    };
+    let host = &rest[..slash];
+    let after_host = &rest[slash..];
+    let (pathname, suffix) = match after_host.find(['?', '#']) {
+        Some(idx) => (&after_host[..idx], &after_host[idx..]),
+        None => (after_host, ""),
+    };
+    let names: Vec<[String; 10]> = pathname
+        .split('/')
+        .map(|segment| forms(&percent_decode(segment)))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut changed = Vec::new();
+    for form in 1..10 {
+        if names.iter().all(|name| name[form] == name[0]) {
+            continue;
+        }
+        let encoded_path: Vec<String> = names
+            .iter()
+            .map(|name| percent_encode_segment(&name[form]))
+            .collect();
+        let varied = format!("file://{host}{}{suffix}", encoded_path.join("/"));
+        if seen.insert(varied.clone()) {
+            changed.push(varied);
+        }
+    }
+    changed
+}
+
+fn spellings(file_path: &str) -> Vec<String> {
+    if file_path.starts_with("file://") {
+        let mut out = vec![file_path.to_owned()];
+        out.extend(url_forms(file_path));
+        out
+    } else {
+        forms(file_path).into_iter().collect()
+    }
+}
+
+/// Pi's `readCandidates`: candidate spellings for an existing entry in the
+/// order tried — the path as written, then its macOS variants, then the path
+/// with Unicode spaces turned into ASCII spaces and its variants. Only the
+/// given spelling is varied, never `cwd`. Deduplicated by `absolute_path`;
+/// the first is always the path as written.
+pub fn read_candidates(file_path: &str, cwd: &Path) -> Result<Vec<PathCandidate>, String> {
+    let written_abs = resolve_to_cwd(file_path, cwd)?;
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    seen.insert(written_abs.clone());
+    candidates.push(PathCandidate {
+        spelling: file_path.to_owned(),
+        absolute_path: written_abs,
+    });
+    for spelling in spellings(file_path).into_iter().skip(1) {
+        if let Ok(absolute_path) = resolve_to_cwd(&spelling, cwd)
+            && seen.insert(absolute_path.clone())
+        {
+            candidates.push(PathCandidate {
+                spelling,
+                absolute_path,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
+/// True when `error` says the path names nothing (`ENOENT`). `ENOTDIR`,
+/// `EACCES`, `ELOOP`, etc. are not absence: the lookup stops so the caller
+/// reports the real error on that spelling.
+pub fn is_absence(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+}
+
+/// Pi's `resolveReadPath` with both the matched spelling and its absolute
+/// path: the first candidate in [`read_candidates`] that names a local entry
+/// by `lstat` (or fails with a non-`ENOENT` error), else the path as written.
+/// An entry at the exact spelling given — even a directory, unreadable file,
+/// or dangling symlink — always wins over fallback spellings.
+pub fn resolve_read_candidate(file_path: &str, cwd: &Path) -> Result<PathCandidate, String> {
+    let candidates = read_candidates(file_path, cwd)?;
+    if candidates.len() == 1 {
+        return Ok(candidates.into_iter().next().expect("non-empty"));
+    }
+    for candidate in &candidates {
+        match std::fs::symlink_metadata(&candidate.absolute_path) {
+            Ok(_) => return Ok(candidate.clone()),
+            Err(error) if !is_absence(&error) => return Ok(candidate.clone()),
+            Err(_) => continue,
+        }
+    }
+    Ok(candidates.into_iter().next().expect("non-empty"))
+}
+
+/// Pi's `resolveReadPath`: the first place of `file_path` in `cwd` that names
+/// a local entry (see [`read_candidates`]), else the path as written.
+pub fn resolve_read_path(file_path: &str, cwd: &Path) -> Result<PathBuf, String> {
+    Ok(resolve_read_candidate(file_path, cwd)?.absolute_path)
 }
 
 #[cfg(test)]
@@ -201,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn expands_home_and_keeps_tilde_names_literal() {
+    fn expands_home_and_keeps_tilde_at_and_unicode_spaces_literal() {
         if let Some(home) = std::env::home_dir() {
             assert_eq!(expand_path("~"), Ok(home.clone()));
             assert_eq!(
@@ -210,10 +338,19 @@ mod tests {
             );
         }
         assert_eq!(expand_path("~draft.md"), Ok(PathBuf::from("~draft.md")));
-        assert_eq!(expand_path("@~draft.md"), Ok(PathBuf::from("~draft.md")));
+        // Pi 1.11.0 #12758: leading `@` and Unicode spaces are kept as written.
+        assert_eq!(
+            expand_path("@types/global.d.ts"),
+            Ok(PathBuf::from("@types/global.d.ts"))
+        );
+        assert_eq!(expand_path("@~draft.md"), Ok(PathBuf::from("@~draft.md")));
         assert_eq!(
             expand_path("file\u{00A0}name.txt"),
-            Ok(PathBuf::from("file name.txt"))
+            Ok(PathBuf::from("file\u{00A0}name.txt"))
+        );
+        assert_eq!(
+            expand_path("会議\u{3000}メモ.md"),
+            Ok(PathBuf::from("会議\u{3000}メモ.md"))
         );
     }
 
@@ -234,8 +371,8 @@ mod tests {
         );
         assert_eq!(resolve_to_cwd("~draft.md", &cwd), Ok(cwd.join("~draft.md")));
         assert_eq!(
-            resolve_to_cwd("@~draft.md", &cwd),
-            Ok(cwd.join("~draft.md"))
+            resolve_to_cwd("@types/global.d.ts", &cwd),
+            Ok(cwd.join("@types").join("global.d.ts"))
         );
         assert_eq!(
             resolve_to_cwd("a/../../b", &cwd),
@@ -299,5 +436,39 @@ mod tests {
         std::fs::write(dir.0.join(nfd), "content").expect("write");
         let found = resolve_read_path("file\u{00e9}.txt", &dir.0).expect("resolves");
         assert!(path_exists(&found));
+
+        // Exact Unicode space spelling wins over plain-space fallback.
+        let unicode_space = "会議\u{3000}メモ.md";
+        std::fs::write(dir.0.join(unicode_space), "unicode").expect("write");
+        std::fs::write(dir.0.join("会議 メモ.md"), "plain").expect("write");
+        assert_eq!(
+            resolve_read_path(unicode_space, &dir.0),
+            Ok(dir.0.join(unicode_space))
+        );
+
+        // Plain-space fallback finds an ASCII-space file when typed with Unicode space.
+        std::fs::write(dir.0.join("plain space.txt"), "plain").expect("write");
+        assert_eq!(
+            resolve_read_path("plain\u{00A0}space.txt", &dir.0),
+            Ok(dir.0.join("plain space.txt"))
+        );
+
+        // Exact spelling only varies the given path, never cwd.
+        let cwd_with_quote = dir.0.join("O'Brien");
+        std::fs::create_dir_all(&cwd_with_quote).expect("mkdir");
+        let candidates = read_candidates("note.txt", &cwd_with_quote).expect("candidates");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].absolute_path, cwd_with_quote.join("note.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_dangling_symlink_wins_over_fallback_variant() {
+        let dir = Dir::new("dangling");
+        let fallback = "plain space.txt";
+        let exact = "plain\u{00A0}space.txt";
+        std::fs::write(dir.0.join(fallback), "fallback").expect("write");
+        std::os::unix::fs::symlink(dir.0.join("nowhere"), dir.0.join(exact)).expect("symlink");
+        assert_eq!(resolve_read_path(exact, &dir.0), Ok(dir.0.join(exact)));
     }
 }

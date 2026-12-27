@@ -1,13 +1,13 @@
 //! The script environment: Pi's codemode prelude, evaluated in each VM before
-//! the script. The JavaScript is `assets/prelude.js`, Pi v1.5.2's
-//! `packages/codemode/src/runtime/prelude-source.ts` with its notice (MIT,
-//! see `NOTICE`) and Bake's changes, each marked `Bake:` in the file: a
+//! the script. The JavaScript is `assets/prelude.js`, Pi v1.12.0's
+//! (`145f6b3a1f9239e82e587ad60a17290227ae1b55`)
+//! `packages/codemode/src/runtime/prelude-source.ts` (without
+//! `pendingNamespaces` or `api()`, which Bake does not have) with its notice
+//! (MIT, see `NOTICE`) and Bake's changes, each marked `Bake:` in the file: a
 //! Promise given to `text()`, `image()`, `console.*`, `store()`, or a call,
 //! or held in the return value, is a `TypeError` naming its path instead of
 //! printing as `{}`, and error positions on the script's first line do not
-//! count the wrapper's prefix. Pi's v1.5.2 differs from v1.3.0's only in
-//! printing numbers with `String()` in `console.*` and thrown values, so
-//! `NaN` and `Infinity` no longer print as `null`.
+//! count the wrapper's prefix.
 //!
 //! The prelude keeps the host bridge in a closure and builds `tools`,
 //! `ALL_TOOLS`, `text`, `image`, `exit`, `console`, `store`, `load`, and the
@@ -58,14 +58,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_pi_v1_5_2s_prelude_with_bakes_changes() {
-        // Pi v1.5.2's `fnv1a(PRELUDE_SOURCE)` is `4dce1bde` over 17,344
-        // characters, computed from `prelude-source.ts` itself by evaluating
-        // its template literal (the same evaluation gives v1.3.0's `8c6c9242`
-        // and 17,233). Bake's changes give this hash; the deterministic
-        // fingerprint names it.
-        assert_eq!(hash(), "96ceb1aa");
-        assert_eq!(source().len(), 19_561);
+    fn is_pi_v1_12_0s_prelude_with_bakes_changes() {
+        // Pinned FNV-1a hash and length of `assets/prelude.js` (Pi v1.12.0
+        // `145f6b3a1f9239e82e587ad60a17290227ae1b55` with Bake's changes);
+        // the deterministic fingerprint names this hash.
+        assert_eq!(hash(), "c61d713e");
+        assert_eq!(source().len(), 22_206);
         assert!(source().contains(&format!(
             "const SCRIPT_PREFIX_COLUMNS = {};",
             crate::vm::SCRIPT_PREFIX.len()

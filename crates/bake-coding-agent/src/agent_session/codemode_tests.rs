@@ -1677,3 +1677,170 @@ async fn a_script_calling_a_tool_every_nine_minutes_is_not_idle() {
     // call.
     assert!(started.elapsed() >= Duration::from_secs(3 * 540));
 }
+
+fn mongo_mcp_servers() -> crate::mcp::McpServers {
+    use std::collections::HashSet;
+
+    use crate::mcp::{McpServerState, McpServers, McpTimings, McpToolFilter, parse_mcp_config};
+
+    let config = parse_mcp_config(
+        &json!({
+            "mcpServers": {
+                "mongo": {
+                    "command": "mongo-mcp",
+                    "description": "MongoDB tools",
+                    "toolExposure": { "bulk": "codemode" }
+                }
+            }
+        })
+        .to_string(),
+        std::path::Path::new("mcp.json"),
+    );
+    assert!(config.errors.is_empty(), "{:?}", config.errors);
+    let servers = McpServers::new(
+        &config.servers,
+        Vec::new(),
+        McpTimings::default(),
+        McpToolFilter::default(),
+        crate::owned_work::WorkGate::default(),
+    );
+    let find = Arc::new(AgentTool::new(
+        "mcp__mongo__find",
+        "mongo/find",
+        "Find documents.",
+        json!({ "type": "object", "properties": { "collection": { "type": "string" } } }),
+        |_id, _args, _signal, _update, _ctx| Box::pin(async { Ok(AgentToolResult::text("found")) }),
+    ));
+    let vector_search = Arc::new(AgentTool::new(
+        "mcp__mongo__vector_search",
+        "mongo/vector_search",
+        "Run a vector search.",
+        json!({ "type": "object", "properties": { "$vectorSearch": { "type": "object" } } }),
+        |_id, args, _signal, _update, _ctx| {
+            Box::pin(async move {
+                Ok(AgentToolResult::text(format!(
+                    "vector:{}",
+                    args["$vectorSearch"]["query"].as_str().unwrap_or_default()
+                )))
+            })
+        },
+    ));
+    let bulk = Arc::new(AgentTool::new(
+        "mcp__mongo__bulk",
+        "mongo/bulk",
+        "Run a bulk operation.",
+        json!({ "type": "object", "properties": { "n": { "type": "number" } } }),
+        |_id, args, _signal, _update, _ctx| {
+            Box::pin(async move { Ok(AgentToolResult::text(format!("bulk:{}", args["n"]))) })
+        },
+    ));
+    servers
+        .publish_connection_listed(
+            0,
+            vec![find, vector_search, bulk],
+            HashSet::from([
+                "mcp__mongo__vector_search".to_owned(),
+                "mcp__mongo__bulk".to_owned(),
+            ]),
+            vec!["vector_search".to_owned()],
+            |count| McpServerState::Connected {
+                tools: count,
+                generation: 1,
+                refresh_error: None,
+            },
+            None,
+            None,
+        )
+        .expect("publish");
+    servers
+}
+
+/// Pi v1.12.0: non-declarable `Direct` MCP tools (`$vectorSearch`) and
+/// explicit `exposure: "codemode"` MCP tools stay callable from `codemode`
+/// scripts, are listed in `codemode`'s description, and are withheld from
+/// direct LLM tool declarations when `codemode` is active.
+#[tokio::test]
+async fn codemode_only_and_non_declarable_mcp_tools_run_in_codemode_without_direct_declaration() {
+    let fx = Fixture::new("codemode-mcp-routing");
+    fx.script(
+        "const a = await tools.mcp__mongo__vector_search({ \"$vectorSearch\": { query: \"hi\" } });\n\
+         const b = await tools.mcp__mongo__bulk({ n: 3 });\n\
+         return `${a} ${b}`;",
+        "c1",
+    );
+    let session = fx.session(vec![echo()], &["echo", "codemode"]).await;
+    session.mcp.set(mongo_mcp_servers()).expect("set mcp");
+
+    let report = session.inspect_context().expect("inspect");
+    assert_eq!(
+        report.direct_tools,
+        ["echo", "codemode", "mcp__mongo__find"]
+    );
+    assert_eq!(
+        report.codemode_tools,
+        [
+            "echo",
+            "mcp__mongo__find",
+            "mcp__mongo__vector_search",
+            "mcp__mongo__bulk",
+        ]
+    );
+
+    session.prompt("go", Vec::new()).await.expect("prompt");
+    let result = codemode_result(&session);
+    assert!(!result.is_error, "{}", result_text(&result));
+    assert_eq!(result_text(&result), "vector:hi bulk:3");
+
+    {
+        let requests = fx.requests.lock().unwrap();
+        let tools = get_current_tools(requests[0].messages());
+        let declared_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(declared_names, ["echo", "codemode", "mcp__mongo__find"]);
+        let codemode_desc = &tools
+            .iter()
+            .find(|t| t.name == "codemode")
+            .expect("codemode")
+            .description;
+        assert!(codemode_desc.contains("## mcp__mongo"), "{codemode_desc}");
+        assert!(
+            codemode_desc.contains("### `mcp__mongo__vector_search`"),
+            "{codemode_desc}"
+        );
+        assert!(
+            codemode_desc.contains("### `mcp__mongo__bulk`"),
+            "{codemode_desc}"
+        );
+        assert!(
+            !codemode_desc.contains("### `mcp__mongo__find`"),
+            "{codemode_desc}"
+        );
+    }
+    session.shutdown().await;
+}
+
+/// When `codemode` is inactive, `codemode`-only and non-declarable MCP tools
+/// are omitted completely so they can never be declared directly to strict
+/// LLM APIs.
+#[tokio::test]
+async fn codemode_only_and_non_declarable_mcp_tools_are_omitted_when_codemode_is_inactive() {
+    let fx = Fixture::new("codemode-mcp-inactive");
+    fx.h.faux
+        .append_responses(vec![fx.recording(faux_assistant_message("done"))]);
+    let session = fx.session(vec![echo()], &["echo"]).await;
+    session.mcp.set(mongo_mcp_servers()).expect("set mcp");
+
+    let report = session.inspect_context().expect("inspect");
+    assert_eq!(report.direct_tools, ["echo", "mcp__mongo__find"]);
+    assert!(report.codemode_tools.is_empty());
+
+    session.prompt("go", Vec::new()).await.expect("prompt");
+    {
+        let requests = fx.requests.lock().unwrap();
+        let declared_names: Vec<String> = get_current_tools(requests[0].messages())
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(declared_names, ["echo", "mcp__mongo__find"]);
+    }
+    session.shutdown().await;
+}

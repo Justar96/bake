@@ -86,7 +86,9 @@ fn summarize_writes_the_summary_and_the_next_request_starts_with_it() {
     assert_eq!(h_requests(&requests), 3, "one summary request");
     let summary_request = request(&requests, 2);
     assert!(
-        summary_request.contains("<conversation>\\n[Assistant]: Echo: beta.\\n</conversation>"),
+        summary_request.contains(
+            "<conversation>\\n[User]: beta\\n\\n[Assistant]: Echo: beta.\\n</conversation>"
+        ),
         "{summary_request}"
     );
     assert!(!summary_request.contains("Additional focus"));

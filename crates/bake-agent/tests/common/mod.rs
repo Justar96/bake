@@ -90,6 +90,7 @@ pub fn tool_call(id: &str, name: &str, arguments: Value) -> ToolCall {
         },
         thought_signature: None,
         namespace: None,
+        arguments_error: None,
     }
 }
 

@@ -255,7 +255,9 @@ fn finish_is_idempotent_closes_the_file_and_rejects_further_appends() {
 }
 
 #[test]
-fn failed_spill_cannot_report_complete_output_or_accept_more_data() {
+fn failed_spill_keeps_in_memory_tail_and_reports_error() {
+    // Pi 1.6.1 #10585: a spill-file creation failure records full_output_error
+    // without poisoning the accumulator or discarding the in-memory tail.
     let root = TempDir::new();
     let mut accumulator = OutputAccumulator::new(OutputAccumulatorOptions {
         limits: TruncationOptions {
@@ -267,13 +269,14 @@ fn failed_spill_cannot_report_complete_output_or_accept_more_data() {
     })
     .unwrap();
     accumulator.append(b"ok").unwrap();
-    assert_eq!(
-        accumulator.append(b"overflow").unwrap_err().kind(),
-        ErrorKind::NotFound
-    );
-    assert!(accumulator.snapshot().is_err());
-    assert!(accumulator.finish().is_err());
-    assert!(accumulator.read_full_output(100).is_err());
+    accumulator.append(b"overflow").unwrap();
+    let snapshot = accumulator.snapshot().unwrap();
+    assert!(snapshot.full_output_path.is_none());
+    assert!(snapshot.full_output_error.is_some());
+    assert_eq!(snapshot.content, "ow");
+    accumulator.finish().unwrap();
+    let full = accumulator.read_full_output(100).unwrap();
+    assert!(full.content.contains("flow"));
     assert_eq!(
         accumulator.append(b"late").unwrap_err().kind(),
         ErrorKind::InvalidInput

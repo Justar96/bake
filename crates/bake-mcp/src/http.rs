@@ -212,7 +212,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use crate::jsonrpc::{error_codes, preview};
+use crate::http_headers::standard_request_headers;
+use crate::jsonrpc::{JsonRpcError, error_codes, preview};
 use crate::protocol::ProtocolVersion;
 use crate::sse::{SseDecoder, SseItem, TooLarge};
 use crate::transport::{DEFAULT_MAX_MESSAGE_BYTES, MessageReceiver, MessageSender, ReceiveError};
@@ -923,10 +924,29 @@ impl MessageSender for HttpSender {
     /// full. Returns before the POST completes; its outcome arrives through
     /// the receiver. Fails once the transport is closing or has failed.
     async fn send(&mut self, message: &[u8]) -> io::Result<()> {
+        self.send_with_headers(message, &[]).await
+    }
+
+    fn sends_headers(&self) -> bool {
+        true
+    }
+
+    fn set_protocol_version(&mut self, version: ProtocolVersion) {
+        *lock(&self.shared.version) = Some(version);
+        if version.is_stateless() {
+            *lock(&self.shared.session) = None;
+        }
+    }
+
+    async fn send_with_headers(
+        &mut self,
+        message: &[u8],
+        headers: &[(String, String)],
+    ) -> io::Result<()> {
         if *self.phase.borrow_and_update() != Phase::Open {
             return Err(self.closed_error());
         }
-        let job = Job::new(message.to_vec());
+        let job = Job::new(message.to_vec(), headers.to_vec());
         let channel = match job.kind {
             JobKind::Request { .. } => &self.requests,
             JobKind::Notice { .. } => &self.notices,
@@ -995,6 +1015,10 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
+    fn is_stateless(&self) -> bool {
+        lock(&self.version).is_some_and(ProtocolVersion::is_stateless)
+    }
+
     /// Replace each configured secret and the session ID in the error's
     /// text with `[redacted]`. Exact matches only: a server body that
     /// encodes or splits a secret is passed on as the server sent it.
@@ -1161,6 +1185,7 @@ impl Config {
 #[derive(Debug)]
 struct Job {
     bytes: Vec<u8>,
+    extra_headers: Vec<(String, String)>,
     kind: JobKind,
 }
 
@@ -1170,6 +1195,8 @@ enum JobKind {
     Request {
         id: Value,
         key: String,
+        method: String,
+        params: Option<Value>,
         initialize: bool,
     },
     /// A notification or an answer. `cancels` is the request a
@@ -1181,13 +1208,15 @@ enum JobKind {
 }
 
 impl Job {
-    fn new(bytes: Vec<u8>) -> Self {
+    fn new(bytes: Vec<u8>, extra_headers: Vec<(String, String)>) -> Self {
         let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let method = value.get("method").and_then(Value::as_str);
         let kind = match (method, value.get("id")) {
             (Some(method), Some(id)) => JobKind::Request {
                 key: id.to_string(),
                 id: id.clone(),
+                method: method.to_owned(),
+                params: value.get("params").cloned(),
                 initialize: method == "initialize",
             },
             (method, _) => JobKind::Notice {
@@ -1197,7 +1226,11 @@ impl Job {
                     .flatten(),
             },
         };
-        Self { bytes, kind }
+        Self {
+            bytes,
+            extra_headers,
+            kind,
+        }
     }
 }
 
@@ -1300,8 +1333,14 @@ impl Supervisor {
                 self.waiting_requests.push_back(job);
             }
             JobKind::Notice { cancels, .. } => {
+                let is_cancel = cancels.is_some();
                 if let Some(key) = cancels {
                     self.cancel(key.clone());
+                }
+                // On the stateless revision, aborting the request's response
+                // stream already cancelled it; do not POST `notifications/cancelled`.
+                if self.context.shared.is_stateless() && is_cancel {
+                    return;
                 }
                 self.waiting_notices.push_back(job);
             }
@@ -1339,13 +1378,22 @@ impl Supervisor {
             let JobKind::Request {
                 id,
                 key,
+                method,
+                params,
                 initialize,
             } = job.kind
             else {
                 continue;
             };
             let context = self.context.clone();
-            let handle = self.tasks.spawn(context.request(job.bytes, id, initialize));
+            let handle = self.tasks.spawn(context.request(
+                job.bytes,
+                id,
+                method,
+                params,
+                job.extra_headers,
+                initialize,
+            ));
             self.kinds
                 .insert(handle.id(), TaskKind::Request { key: key.clone() });
             self.requests.insert(key, handle);
@@ -1393,6 +1441,7 @@ impl Supervisor {
         if open
             && matches!(end, Some(TaskEnd::Initialized))
             && self.context.config.open_server_stream
+            && !self.context.shared.is_stateless()
             && !self.server_stream_started
         {
             self.server_stream_started = true;
@@ -1465,6 +1514,9 @@ async fn delete_session(
     config: &Config,
     shared: &Shared,
 ) -> SessionClose {
+    if shared.is_stateless() {
+        return SessionClose::NoSession;
+    }
     if matches!(
         *lock(&shared.failure),
         Some(HttpError::SessionExpired { .. })
@@ -1551,9 +1603,39 @@ impl Context {
     }
 
     async fn post(&self, bytes: Vec<u8>) -> Result<Response, HttpError> {
+        let (response, carried) = self.post_raw(bytes, &[], None).await?;
+        check(response, carried).await
+    }
+
+    async fn post_raw(
+        &self,
+        bytes: Vec<u8>,
+        extra_headers: &[(String, String)],
+        method_and_params: Option<(&str, Option<&Value>)>,
+    ) -> Result<(Response, bool), HttpError> {
         let (mut headers, carried) = self.headers();
         headers.insert(header::ACCEPT, HeaderValue::from_static(POST_ACCEPT));
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(JSON));
+        if self.shared.is_stateless()
+            && let Some((method, params)) = method_and_params
+        {
+            for (name, value) in extra_headers {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(value),
+                ) {
+                    headers.insert(name, value);
+                }
+            }
+            for (name, value) in standard_request_headers(method, params) {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    headers.insert(name, value);
+                }
+            }
+        }
         let response = self
             .client
             .post(self.config.url.clone())
@@ -1562,7 +1644,7 @@ impl Context {
             .send()
             .await
             .map_err(HttpError::network)?;
-        check(response, carried).await
+        Ok((response, carried))
     }
 
     /// Open a GET stream, resuming after `last_id`. `None` when the server
@@ -1598,8 +1680,26 @@ impl Context {
     }
 
     /// One request's POST, through its response.
-    async fn request(self, bytes: Vec<u8>, id: Value, initialize: bool) -> TaskEnd {
-        let failure = match self.exchange(bytes, &id, initialize).await {
+    async fn request(
+        self,
+        bytes: Vec<u8>,
+        id: Value,
+        method: String,
+        params: Option<Value>,
+        extra_headers: Vec<(String, String)>,
+        initialize: bool,
+    ) -> TaskEnd {
+        let failure = match self
+            .exchange(
+                bytes,
+                &id,
+                &method,
+                params.as_ref(),
+                &extra_headers,
+                initialize,
+            )
+            .await
+        {
             Ok(()) => return TaskEnd::Done,
             Err(failure) => failure,
         };
@@ -1618,9 +1718,33 @@ impl Context {
         TaskEnd::Done
     }
 
-    async fn exchange(&self, bytes: Vec<u8>, id: &Value, initialize: bool) -> Result<(), Failure> {
-        let response = self.post(bytes).await?;
-        if initialize {
+    async fn exchange(
+        &self,
+        bytes: Vec<u8>,
+        id: &Value,
+        method: &str,
+        params: Option<&Value>,
+        extra_headers: &[(String, String)],
+        initialize: bool,
+    ) -> Result<(), Failure> {
+        let (response, carried) = self
+            .post_raw(bytes, extra_headers, Some((method, params)))
+            .await?;
+        let stateless = self.shared.is_stateless();
+        let response = match check(response, carried).await {
+            Ok(response) => response,
+            Err(HttpError::Status { status, body })
+                if (stateless || (initialize && status == 400)) && (400..500).contains(&status) =>
+            {
+                if let Some(rpc_error) = json_rpc_error_in(&body) {
+                    self.deliver(json_rpc_error_message(id, rpc_error)).await?;
+                    return Ok(());
+                }
+                return Err(HttpError::Status { status, body }.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if initialize && !stateless {
             self.capture_session(&response)?;
         }
         let status = response.status();
@@ -1645,6 +1769,9 @@ impl Context {
     /// assigns it there only, so a later response cannot rebind the session
     /// (Pi takes it from any response).
     fn capture_session(&self, response: &Response) -> Result<(), HttpError> {
+        if self.shared.is_stateless() {
+            return Ok(());
+        }
         let Some(value) = response.headers().get(SESSION_HEADER) else {
             return Ok(());
         };
@@ -1738,6 +1865,9 @@ impl Context {
                 }
             }
             if failure.as_ref().is_some_and(|error| !error.is_retryable()) {
+                break;
+            }
+            if self.shared.is_stateless() {
                 break;
             }
             let Some(last_id) = cursor.last_id.clone() else {
@@ -1889,6 +2019,7 @@ impl Context {
                 .pointer("/result/protocolVersion")
                 .and_then(Value::as_str)
                 .and_then(ProtocolVersion::parse)
+            && !version.is_stateless()
         {
             *lock(&self.shared.version) = Some(version);
         }
@@ -1944,7 +2075,46 @@ fn backoff(reconnect: Reconnect, attempt: u32, server: Option<Duration>) -> Dura
         .min(reconnect.max_delay)
 }
 
-/// A JSON-RPC error response for `id` (`null` for a diagnostic).
+/// Extract a JSON-RPC 2.0 error object from an HTTP error body (Pi's
+/// `jsonRpcErrorIn`), which servers on the stateless revision send with 4xx
+/// statuses.
+pub fn json_rpc_error_in(body: &str) -> Option<JsonRpcError> {
+    let Value::Object(parsed) = serde_json::from_str::<Value>(body).ok()? else {
+        return None;
+    };
+    if parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return None;
+    }
+    let error = parsed.get("error")?.as_object()?;
+    let code = error.get("code")?.as_i64()?;
+    let message = error.get("message")?.as_str()?.to_owned();
+    let data = error.get("data").cloned();
+    Some(JsonRpcError {
+        code,
+        message,
+        data,
+    })
+}
+
+/// A JSON-RPC error response for `id` carrying an explicit [`JsonRpcError`].
+fn json_rpc_error_message(id: &Value, rpc_error: JsonRpcError) -> Vec<u8> {
+    let mut error = Map::new();
+    error.insert("code".into(), rpc_error.code.into());
+    error.insert("message".into(), rpc_error.message.into());
+    if let Some(data) = rpc_error.data {
+        error.insert("data".into(), data);
+    }
+    let mut response = Map::new();
+    response.insert("jsonrpc".into(), "2.0".into());
+    response.insert("id".into(), id.clone());
+    response.insert("error".into(), Value::Object(error));
+    Value::Object(response).to_string().into_bytes()
+}
+
+/// A JSON-RPC error response synthesized by the transport for `id` (`null`
+/// for a diagnostic). Marked with `_bakeTransportError` so `Auto` mode does
+/// not mistake a transport failure (redirect, network error, 5xx, non-JSON-RPC
+/// 400) for a server JSON-RPC rejection of `initialize`.
 fn error_message(id: &Value, message: String) -> Vec<u8> {
     let mut error = Map::new();
     error.insert("code".into(), error_codes::INTERNAL_ERROR.into());
@@ -1953,6 +2123,7 @@ fn error_message(id: &Value, message: String) -> Vec<u8> {
     response.insert("jsonrpc".into(), "2.0".into());
     response.insert("id".into(), id.clone());
     response.insert("error".into(), Value::Object(error));
+    response.insert("_bakeTransportError".into(), Value::Bool(true));
     Value::Object(response).to_string().into_bytes()
 }
 
@@ -2116,18 +2287,25 @@ mod tests {
 
     #[test]
     fn jobs_are_classified_once() {
-        let job = Job::new(br#"{"jsonrpc":"2.0","id":3,"method":"initialize"}"#.to_vec());
+        let job = Job::new(
+            br#"{"jsonrpc":"2.0","id":3,"method":"initialize"}"#.to_vec(),
+            Vec::new(),
+        );
         assert!(
             matches!(job.kind, JobKind::Request { ref key, initialize: true, .. } if key == "3")
         );
         let job = Job::new(
             br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}"#
                 .to_vec(),
+            Vec::new(),
         );
         assert!(
             matches!(job.kind, JobKind::Notice { cancels: Some(ref key), initialized: false } if key == "3")
         );
-        let job = Job::new(br#"{"jsonrpc":"2.0","id":"s1","result":{}}"#.to_vec());
+        let job = Job::new(
+            br#"{"jsonrpc":"2.0","id":"s1","result":{}}"#.to_vec(),
+            Vec::new(),
+        );
         assert!(matches!(
             job.kind,
             JobKind::Notice {
@@ -2135,6 +2313,27 @@ mod tests {
                 initialized: false
             }
         ));
+    }
+
+    #[test]
+    fn json_rpc_error_in_parses_valid_errors_only() {
+        let err = json_rpc_error_in(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"Unsupported","data":{"supported":["2026-07-28"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(err.code, -32022);
+        assert_eq!(err.message, "Unsupported");
+        assert!(err.data.is_some());
+
+        assert!(json_rpc_error_in("Invalid Accept header").is_none());
+        assert!(
+            json_rpc_error_in(r#"{"jsonrpc":"1.0","error":{"code":-1,"message":"x"}}"#).is_none()
+        );
+        assert!(
+            json_rpc_error_in(r#"{"jsonrpc":"2.0","error":{"code":"bad","message":"x"}}"#)
+                .is_none()
+        );
+        assert!(json_rpc_error_in(r#"{"jsonrpc":"2.0","result":{}}"#).is_none());
     }
 
     #[test]

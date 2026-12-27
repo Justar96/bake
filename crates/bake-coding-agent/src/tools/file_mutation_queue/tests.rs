@@ -341,16 +341,34 @@ fn creating_a_file_does_not_change_its_key() {
     assert_eq!(mutation_key(&path).unwrap(), before);
 }
 
+#[cfg(unix)]
+#[test]
+fn nonexistent_files_under_symlinked_parent_share_the_queue_key() {
+    let root = TempDir::new();
+    let real_dir = root.file("real");
+    let link_dir = root.file("link");
+    fs::create_dir(&real_dir).unwrap();
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let via_real = real_dir.join("nested").join("new.txt");
+    let via_link = link_dir.join("nested").join("new.txt");
+    assert_eq!(
+        mutation_key(&via_real).unwrap(),
+        mutation_key(&via_link).unwrap()
+    );
+    assert!(!via_real.exists());
+}
+
 #[cfg(windows)]
 #[test]
-fn windows_verbatim_keys_match_regular_drive_and_unc_paths() {
+fn windows_verbatim_and_case_keys_match_regular_drive_and_unc_paths() {
     for (verbatim, ordinary) in [
-        (r"\\?\C:\work\file", r"C:\work\file"),
-        (r"\\?\UNC\server\share\file", r"\\server\share\file"),
+        (r"\\?\C:\Work\File", r"c:\work\file"),
+        (r"\\?\UNC\Server\Share\File", r"\\server\share\file"),
     ] {
         assert_eq!(
             normalize_key(PathBuf::from(verbatim)),
-            PathBuf::from(ordinary)
+            normalize_key(PathBuf::from(ordinary))
         );
     }
 }

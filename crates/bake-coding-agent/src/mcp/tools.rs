@@ -2,12 +2,20 @@
 //!
 //! Adapted from Pi v1.3.0 `src/extensions/mcp/tools.ts`
 //! (`createMcpToolDefinition`, `convertMcpResult`, `toModelContent`,
-//! `limitMcpContent`, `toParameters`) and `packages/mcp/src/protocol/content.ts`
-//! (`toLlmContent`), with Bake's public names ([`super::names`]) and Bake's
-//! all-or-nothing tool list: a
-//! listing with a repeated name, a non-object input schema, or a definition
+//! `limitMcpContent`, `toParameters`), `packages/mcp/src/protocol/content.ts`
+//! (`toLlmContent`), and Pi v1.12.0 (`145f6b3a1f9239e82e587ad60a17290227ae1b55`)
+//! `packages/mcp/src/input-schema.ts` (`isMcpInputSchemaDeclarable`),
+//! `packages/mcp/src/result-schema.ts` (`McpContent`), and
+//! `packages/coding-agent/src/extensions/mcp/index.ts` (`isDemoted`), with
+//! Bake's public names ([`super::names`]) and Bake's all-or-nothing tool list:
+//! a listing with a repeated name, a non-object input schema, or a definition
 //! over the bounds below is refused whole, so a server's tools are always one
-//! coherent generation.
+//! coherent generation. Tools configured with `McpExposure::Codemode` or
+//! `Direct` tools whose input schema is not declarable
+//! ([`is_mcp_input_schema_declarable`]) are planned with `codemode_only: true`
+//! so they stay callable from `codemode` scripts without breaking direct LLM
+//! requests, and demoted `Direct` tool names are recorded separately in
+//! `non_declarable` for diagnostics.
 //!
 //! Results follow Pi: text and images pass through, embedded text resources
 //! become text, resource links and other blocks become short notes, binary
@@ -99,16 +107,79 @@ pub(crate) struct PlannedTool {
     /// The server hints the tool is read-only (`annotations.readOnlyHint`)
     /// and its entry sets `trustReadOnly`.
     pub(crate) trusted_read: bool,
+    /// Reachable only from `codemode` scripts (never declared directly to LLM
+    /// providers): either configured `McpExposure::Codemode`, or a `Direct`
+    /// tool demoted because its input schema is not declarable.
+    pub(crate) codemode_only: bool,
 }
 
-/// The tools of one listing the model will see, in the server's order,
-/// without those whose exposure is hidden; or why the listing is refused.
+/// The planned tools of one server listing, plus any `direct` tools demoted to
+/// `codemode`-only because their input schema is not declarable to LLM
+/// providers.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlannedToolList {
+    pub(crate) tools: Vec<PlannedTool>,
+    pub(crate) non_declarable: Vec<String>,
+}
+
+/// Property names every LLM tool API accepts (`^[a-zA-Z0-9_.-]{1,64}$`):
+/// Anthropic rejects a whole request with a tool schema that has another.
+fn is_declarable_property_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+/// Pi v1.12.0's `isMcpInputSchemaDeclarable` (`packages/mcp/src/input-schema.ts`,
+/// `145f6b3a1f9239e82e587ad60a17290227ae1b55`): whether every property name in
+/// `schema`, at any depth, matches `^[a-zA-Z0-9_.-]{1,64}$` so LLM tool APIs
+/// accept it. Data keywords (`const`, `enum`, `default`, `examples`) are not
+/// schema property names and are skipped. Uses an explicit stack so deeply
+/// nested wire schemas cannot overflow the call stack.
+pub fn is_mcp_input_schema_declarable(schema: &Value) -> bool {
+    let mut stack = vec![schema];
+    while let Some(current) = stack.pop() {
+        match current {
+            Value::Array(items) => {
+                stack.extend(items.iter());
+            }
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if key == "properties"
+                        && let Value::Object(properties) = value
+                    {
+                        for (name, property) in properties {
+                            if !is_declarable_property_name(name) {
+                                return false;
+                            }
+                            stack.push(property);
+                        }
+                        continue;
+                    }
+                    if !SCHEMA_DATA_KEYWORDS.contains(&key.as_str()) {
+                        stack.push(value);
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    true
+}
+
+/// The tools of one listing, in the server's order, without those whose
+/// exposure is hidden; tools configured `codemode` and `direct` tools whose
+/// input schema is not declarable ([`is_mcp_input_schema_declarable`]) are
+/// planned with `codemode_only: true`, and the demoted `direct` tool names
+/// are also recorded in `non_declarable`; or why the listing is refused.
 pub(crate) fn plan_tools(
     server: &str,
     settings: &McpServerSettings,
     tools: &[ListedTool<'_>],
-) -> Result<Vec<PlannedTool>, String> {
+) -> Result<PlannedToolList, String> {
     let mut planned: Vec<PlannedTool> = Vec::with_capacity(tools.len());
+    let mut non_declarable: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for tool in tools {
         let name = tool.name;
@@ -118,9 +189,20 @@ pub(crate) fn plan_tools(
             ));
         }
         let parameters = to_parameters(name, tool.input_schema)?;
-        if settings.tool_exposure(name) == McpExposure::Hidden {
+        let exposure = settings.tool_exposure(name);
+        if exposure == McpExposure::Hidden {
             continue;
         }
+        // Pi's `isDemoted`: a `direct` tool whose schema has parameter names
+        // LLM providers reject is routed to `codemode`-only and recorded for
+        // diagnostics so it stays callable from scripts without breaking
+        // direct requests.
+        let demoted =
+            exposure == McpExposure::Direct && !is_mcp_input_schema_declarable(&parameters);
+        if demoted {
+            non_declarable.push(name.to_owned());
+        }
+        let codemode_only = exposure == McpExposure::Codemode || demoted;
         let public = public_tool_name(server, name);
         if let Some(other) = planned.iter().find(|other| other.name == public) {
             return Err(format!(
@@ -148,6 +230,7 @@ pub(crate) fn plan_tools(
                     .and_then(Value::as_object),
             ),
             trusted_read: settings.trust_read_only && read_only_hint(tool.definition),
+            codemode_only,
         });
     }
     if planned.len() > MAX_TOOLS_PER_SERVER {
@@ -156,7 +239,10 @@ pub(crate) fn plan_tools(
             planned.len()
         ));
     }
-    Ok(planned)
+    Ok(PlannedToolList {
+        tools: planned,
+        non_declarable,
+    })
 }
 
 /// Whether a definition's `annotations.readOnlyHint` is `true`.
@@ -225,6 +311,7 @@ fn agent_tool(caller: Arc<Caller>, planned: PlannedTool) -> AgentTool {
         parameters,
         output_schema,
         trusted_read,
+        codemode_only: _,
     } = planned;
     let label = format!("{}/{tool}", caller.server);
     let mut agent_tool = AgentTool::new(
@@ -281,9 +368,11 @@ fn agent_tool(caller: Arc<Caller>, planned: PlannedTool) -> AgentTool {
     agent_tool
 }
 
-/// Pi v1.3.0's `CONTENT_BLOCK_SCHEMA`.
+/// Pi v1.12.0's `CONTENT_BLOCK_SCHEMA` (`packages/mcp/src/result-schema.ts`,
+/// `145f6b3a1f9239e82e587ad60a17290227ae1b55`).
 fn content_block_schema() -> Value {
     json!({
+        "title": "McpContent",
         "type": "object",
         "properties": {
             "type": { "enum": ["text", "image", "audio", "resource_link", "resource"] },

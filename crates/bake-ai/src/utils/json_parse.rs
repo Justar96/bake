@@ -1,6 +1,7 @@
 //! Lenient JSON for provider events and streamed tool arguments.
 //!
-//! Ported from Pi `packages/ai/src/utils/json-parse.ts` (v1.1.0) and the
+//! Ported from Pi `packages/ai/src/utils/json-parse.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`) and the
 //! `partial-json` 0.1.7 parser it calls (MIT, Copyright (c) 2023
 //! Promplate; see `NOTICE`). JavaScript strings index UTF-16 code units; the
 //! ported scanners index Unicode scalar values, which only differs inside
@@ -178,6 +179,32 @@ pub fn parse_streaming_json_object(partial_json: Option<&str>) -> JsonObject {
     match parse_streaming_json(partial_json) {
         Value::Object(object) => object,
         _ => JsonObject::new(),
+    }
+}
+
+/// Parses the model's complete arguments text of a finished tool call (Pi
+/// `parseToolCallArguments`).
+///
+/// Unlike [`parse_streaming_json_object`], this never keeps a partially parsed
+/// prefix: once the call is finished, non-empty text that is not a valid JSON
+/// object yields an empty object and an error message that includes the raw
+/// text the model sent, so tool validation can report it back to the model.
+pub fn parse_tool_call_arguments(json: Option<&str>) -> (JsonObject, Option<String>) {
+    let Some(text) = json.filter(|text| !text.trim().is_empty()) else {
+        return (JsonObject::new(), None);
+    };
+    match parse_json_with_repair(text) {
+        Ok(Value::Object(object)) => (object, None),
+        Ok(_) => (
+            JsonObject::new(),
+            Some(format!(
+                "Tool arguments must be a JSON object\n\nReceived arguments:\n{text}"
+            )),
+        ),
+        Err(error) => (
+            JsonObject::new(),
+            Some(format!("{error}\n\nReceived arguments:\n{text}")),
+        ),
     }
 }
 
@@ -827,6 +854,30 @@ mod tests {
         assert_eq!(
             parse_streaming_json_object(Some("{\"k\":\"v\"}")).get("k"),
             Some(&json!("v"))
+        );
+    }
+
+    #[test]
+    fn parse_tool_call_arguments_reports_malformed_or_non_object_json() {
+        assert_eq!(parse_tool_call_arguments(None), (JsonObject::new(), None));
+        assert_eq!(
+            parse_tool_call_arguments(Some("   ")),
+            (JsonObject::new(), None)
+        );
+        let (ok, err) = parse_tool_call_arguments(Some("{\"path\":\"a.rs\"}"));
+        assert_eq!(err, None);
+        assert_eq!(ok.get("path"), Some(&json!("a.rs")));
+
+        let (args, err) = parse_tool_call_arguments(Some("{\"path\":\"a.rs\""));
+        assert!(args.is_empty());
+        let err = err.expect("malformed JSON error");
+        assert!(err.contains("Received arguments:\n{\"path\":\"a.rs\""));
+
+        let (args, err) = parse_tool_call_arguments(Some("[1, 2]"));
+        assert!(args.is_empty());
+        assert_eq!(
+            err.as_deref(),
+            Some("Tool arguments must be a JSON object\n\nReceived arguments:\n[1, 2]")
         );
     }
 

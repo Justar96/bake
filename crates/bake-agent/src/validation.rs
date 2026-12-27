@@ -1,6 +1,7 @@
 //! Tool-argument coercion and JSON-schema validation.
 //!
-//! Ported from Pi `packages/ai/src/utils/validation.ts` (v1.1.0), which the
+//! Ported from Pi `packages/ai/src/utils/validation.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`), which the
 //! agent loop calls before it runs a tool. Pi's steps are kept in order:
 //! optional `null` members are dropped, primitives are coerced with Pi's
 //! AJV-compatible rules (`"42"` to `42`, `"true"` to `true`, `null` to `""`,
@@ -75,6 +76,16 @@ pub fn validate_tool_call(tools: &[Tool], tool_call: &ToolCall) -> Result<Value,
         .iter()
         .find(|tool| tool.name == tool_call.name)
         .ok_or_else(|| format!("Tool \"{}\" not found", tool_call.name))?;
+    if let Some(error) = tool_call
+        .arguments_error
+        .as_deref()
+        .filter(|error| !error.is_empty())
+    {
+        return Err(format!(
+            "Invalid arguments for tool \"{}\": {error}",
+            tool_call.name
+        ));
+    }
     validate_tool_arguments(
         &tool.parameters,
         &tool_call.name,
@@ -1801,5 +1812,34 @@ mod tests {
         assert_eq!(js_number("NaN"), None);
         assert_eq!(js_number("1e"), None);
         assert_eq!(js_number("12px"), None);
+    }
+
+    #[test]
+    fn validate_tool_call_reports_arguments_error_before_schema_validation() {
+        let tools = vec![Tool {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }),
+            constrained_sampling: None,
+        }];
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "read".into(),
+            arguments: Map::new(),
+            arguments_error: Some(
+                "EOF while parsing an object\n\nReceived arguments:\n{\"path\":\"a.rs\"".into(),
+            ),
+            ..ToolCall::default()
+        };
+        assert_eq!(
+            validate_tool_call(&tools, &call),
+            Err(
+                "Invalid arguments for tool \"read\": EOF while parsing an object\n\nReceived arguments:\n{\"path\":\"a.rs\""
+                    .into()
+            )
+        );
     }
 }

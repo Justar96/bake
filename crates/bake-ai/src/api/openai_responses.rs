@@ -1,7 +1,7 @@
 //! The OpenAI Responses protocol (`openai-responses`).
 //!
-//! Ported from Pi `packages/ai/src/api/openai-responses.ts` (v1.1.0, with
-//! v1.4.0's ChatGPT workspace limit hint): compatibility defaults, request
+//! Ported from Pi `packages/ai/src/api/openai-responses.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`): compatibility defaults, request
 //! building, prompt-cache fields, reasoning effort, service-tier pricing, and
 //! the stream lifecycle. The request goes to
 //! `{baseUrl}/responses` as the `openai` SDK sends it. Not ported: GitHub
@@ -26,7 +26,7 @@ use crate::options::{
 use crate::stream::ApiProvider;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, CacheRetention, Model, ModelThinkingLevel,
-    SessionAffinityFormat, StopReason, ThinkingLevel, TranscriptContext, Usage,
+    PromptCacheKeyMode, SessionAffinityFormat, StopReason, ThinkingLevel, TranscriptContext, Usage,
 };
 use crate::utils::abort::is_aborted;
 use crate::utils::error_body::{ProviderError, format_provider_error, normalize_provider_error};
@@ -63,6 +63,7 @@ pub struct ResolvedResponsesCompat {
     pub supports_mid_convo_system_messages: bool,
     pub send_session_affinity_headers: bool,
     pub session_affinity_format: SessionAffinityFormat,
+    pub prompt_cache_key_mode: PromptCacheKeyMode,
     pub supports_long_cache_retention: bool,
     pub supports_strict_mode: bool,
     pub supports_explicit_prompt_cache_mode: bool,
@@ -85,6 +86,9 @@ pub fn get_compat(model: &Model) -> ResolvedResponsesCompat {
             .unwrap_or(false),
         send_session_affinity_headers: compat.send_session_affinity_headers.unwrap_or(true),
         session_affinity_format: compat.session_affinity_format.unwrap_or(detected_affinity),
+        prompt_cache_key_mode: compat
+            .prompt_cache_key_mode
+            .unwrap_or(PromptCacheKeyMode::Auto),
         supports_long_cache_retention: compat.supports_long_cache_retention.unwrap_or(true),
         supports_strict_mode: compat.supports_strict_mode.unwrap_or(false),
         supports_explicit_prompt_cache_mode: compat
@@ -136,9 +140,9 @@ pub fn build_params(
     params.insert("model".into(), json!(model.id));
     params.insert("input".into(), Value::Array(input));
     params.insert("stream".into(), json!(true));
-    if retention != CacheRetention::None
-        && let Some(session_id) = &options.base.session_id
-    {
+    let send_prompt_cache_key = retention != CacheRetention::None
+        && compat.prompt_cache_key_mode != PromptCacheKeyMode::Disabled;
+    if send_prompt_cache_key && let Some(session_id) = &options.base.session_id {
         params.insert(
             "prompt_cache_key".into(),
             json!(session_id.chars().take(64).collect::<String>()),
@@ -343,7 +347,7 @@ async fn run_inner(
             affinity.push(("x-session-id".into(), Some(session_id.to_owned())));
         } else {
             if compat.session_affinity_format == SessionAffinityFormat::Openai {
-                affinity.push(("session_id".into(), Some(session_id.to_owned())));
+                affinity.push(("session-id".into(), Some(session_id.to_owned())));
             }
             affinity.push(("x-client-request-id".into(), Some(session_id.to_owned())));
             if model

@@ -16,8 +16,9 @@ use bake_codemode::{Failure, OutputItem, ScriptError, ToolNamespace};
 use serde_json::{Value, json};
 
 use super::execute::{
-    Admission, CallView, Ending, Item, Records, StatusCounts, execute_codemode, execute_with,
-    format_error, format_output, join_adjacent_text, save_images, truncate_output,
+    Admission, CallView, Catalog as ExecuteCatalog, Ending, Item, Records, StatusCounts,
+    execute_codemode, execute_with, format_error, format_output, join_adjacent_text, save_images,
+    truncate_output,
 };
 use super::*;
 use crate::session::SessionEntry;
@@ -193,7 +194,7 @@ fn the_description_without_tools_is_pis_text() {
     assert_eq!(
         description,
         [
-            "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.",
+            "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node or browser APIs (no `process`, `require`, `fs`, `fetch`, or timers): reach files, commands, and the network through tools.",
             "- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.",
             "- Optional first line: `// @options: {\"max_output_tokens\": 10000}`. Adding `\"timeout_ms\": N` ends the script and cancels its calls after N ms.",
             "",
@@ -274,11 +275,13 @@ fn loadout(
             Vec::new()
         }
     };
+    let not_codemode_only = |_: &str| false;
     prepare_codemode_loadout(
         &ToolLoadout {
             declared,
             namespace: &no_namespace,
             guidelines: &guidelines,
+            codemode_only: &not_codemode_only,
         },
         mode,
         budget,
@@ -324,6 +327,97 @@ fn presents_callable_tools_per_codemode_mode() {
     // Hidden tools' guidelines move to their codemode sections.
     assert!(codemode.contains("- Follow supplied read guideline."));
     assert_eq!(only.hidden_declarations, ["read", "echo"]);
+}
+
+/// Pi v1.12.0: `codemode_only` tools (explicit `exposure: "codemode"` or
+/// demoted non-declarable tools) are hidden from direct declarations and
+/// listed in `codemode`'s description even when `codemode.mode == On`, while
+/// sessions without `codemode_only` tools keep `codemode`'s description
+/// byte-for-byte unchanged.
+#[test]
+fn codemode_only_tools_are_hidden_and_listed_in_on_mode() {
+    let read = tool("read", "Read a file.");
+    let direct_mcp = tool("mcp__mongo__find", "Find documents.");
+    let codemode_mcp = tool("mcp__mongo__vector_search", "Vector search.");
+    let declared = vec![
+        read,
+        direct_mcp,
+        codemode_mcp,
+        Arc::new(create_codemode_tool(None)),
+    ];
+    let namespace = |name: &str| {
+        name.starts_with("mcp__mongo__").then(|| CodemodeNamespace {
+            namespace: ToolNamespace {
+                name: "mcp__mongo".to_owned(),
+                description: Some("MongoDB tools".to_owned()),
+                instructions: None,
+            },
+            aliases: vec!["mongo".to_owned()],
+        })
+    };
+    let no_guidelines = |_: &str| Vec::new();
+    let none_only = |_: &str| false;
+    let baseline = prepare_codemode_loadout(
+        &ToolLoadout {
+            declared: &declared[..2],
+            namespace: &namespace,
+            guidelines: &no_guidelines,
+            codemode_only: &none_only,
+        },
+        CodemodeMode::On,
+        None,
+    );
+    assert_eq!(
+        description_of(&baseline, "codemode").unwrap(),
+        create_codemode_description(&[], &CodemodeDescriptionOptions::default())
+    );
+    assert!(baseline.hidden_declarations.is_empty());
+
+    let is_codemode_only = |name: &str| name == "mcp__mongo__vector_search";
+    let on = prepare_codemode_loadout(
+        &ToolLoadout {
+            declared: &declared,
+            namespace: &namespace,
+            guidelines: &no_guidelines,
+            codemode_only: &is_codemode_only,
+        },
+        CodemodeMode::On,
+        None,
+    );
+    // Direct tools stay directly declared with `Codemode:` guidance.
+    assert!(description_of(&on, "read").is_some());
+    assert!(description_of(&on, "mcp__mongo__find").is_some());
+    // `codemode_only` tool is not annotated as direct, is hidden from direct
+    // declarations, and is listed in `codemode`'s description under its namespace.
+    assert!(description_of(&on, "mcp__mongo__vector_search").is_none());
+    assert_eq!(on.hidden_declarations, ["mcp__mongo__vector_search"]);
+    let codemode = description_of(&on, "codemode").unwrap();
+    assert!(codemode.contains("Nested tools:"));
+    assert!(codemode.contains("## mcp__mongo"));
+    assert!(codemode.contains("### `mcp__mongo__vector_search`"));
+    assert!(!codemode.contains("### `mcp__mongo__find`"));
+    assert!(!codemode.contains("### `read`"));
+
+    // In `only` mode, all callable tools (direct + codemode-only) are hidden
+    // and listed.
+    let only = prepare_codemode_loadout(
+        &ToolLoadout {
+            declared: &declared,
+            namespace: &namespace,
+            guidelines: &no_guidelines,
+            codemode_only: &is_codemode_only,
+        },
+        CodemodeMode::Only,
+        None,
+    );
+    assert_eq!(
+        only.hidden_declarations,
+        ["read", "mcp__mongo__find", "mcp__mongo__vector_search"]
+    );
+    let codemode_only_desc = description_of(&only, "codemode").unwrap();
+    assert!(codemode_only_desc.contains("### `read`"));
+    assert!(codemode_only_desc.contains("### `mcp__mongo__find`"));
+    assert!(codemode_only_desc.contains("### `mcp__mongo__vector_search`"));
 }
 
 /// Pi's #10343: with no budget left, `only` lists no declaration.
@@ -401,6 +495,172 @@ fn describes_structured_results_by_their_fields() {
         describe_script_call(&dashed),
         "Search.\n\nCodemode: `tools.mcp__dev_radius__search(args)` resolves to `Array<string>`."
     );
+}
+
+#[test]
+fn describes_structured_results_behind_local_refs_and_stops_at_cycles() {
+    let mut top_ref = (*tool("mcp__docs__get", "Get a document.")).clone();
+    top_ref.output_schema = Some(json!({
+        "$ref": "#/$defs/Result~1Wrapper%20V1",
+        "$defs": {
+            "Result/Wrapper V1": {
+                "type": "object",
+                "required": ["content"],
+                "properties": {
+                    "content": { "type": "string" },
+                    "structuredContent": { "$ref": "#/$defs/Payload" }
+                }
+            },
+            "Payload": {
+                "type": "object",
+                "required": ["results"],
+                "properties": {
+                    "results": { "type": "array", "items": { "type": "string" } },
+                    "cursor": { "type": "string" }
+                }
+            }
+        }
+    }));
+    assert_eq!(
+        describe_script_call(&top_ref),
+        "Get a document.\n\nCodemode: `tools.mcp__docs__get(args)` resolves to `{ content, structuredContent?: { results, cursor? } }`."
+    );
+
+    // Cyclic `$ref` terminates without overflowing the stack.
+    let mut cyclic = (*tool("mcp__tree__node", "Get node.")).clone();
+    cyclic.output_schema = Some(json!({
+        "$ref": "#/$defs/Node",
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "parent": { "$ref": "#/$defs/Node" }
+                }
+            }
+        }
+    }));
+    assert_eq!(
+        describe_script_call(&cyclic),
+        "Get node.\n\nCodemode: `tools.mcp__tree__node(args)` resolves to `{ id, parent?: { id, parent? } }`."
+    );
+
+    // Mutual `$ref` cycle at the root falls back cleanly.
+    let mut pure_cycle = (*tool("mcp__cycle__loop", "Loop.")).clone();
+    pure_cycle.output_schema = Some(json!({
+        "$ref": "#/$defs/A",
+        "$defs": {
+            "A": { "$ref": "#/$defs/B" },
+            "B": { "$ref": "#/$defs/A" }
+        }
+    }));
+    assert_eq!(
+        describe_script_call(&pure_cycle),
+        "Loop.\n\nCodemode: `tools.mcp__cycle__loop(args)` resolves to `unknown`."
+    );
+}
+
+#[test]
+fn search_tools_omits_shared_namespace_text_when_filtering_to_one_namespace() {
+    struct NamespacedHost {
+        namespaces: HashMap<String, CodemodeNamespace>,
+    }
+
+    impl CodemodeHost for NamespacedHost {
+        fn tool_namespace(&self, name: &str) -> Option<CodemodeNamespace> {
+            self.namespaces.get(name).cloned()
+        }
+
+        fn tool_guidelines(&self, _name: &str) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn tool_description(&self, _name: &str) -> Option<String> {
+            None
+        }
+
+        fn load_store(&self) -> BoxFuture<'static, Result<bake_codemode::StoreValues, String>> {
+            Box::pin(async { Ok(bake_codemode::StoreValues::new()) })
+        }
+
+        fn append_store(
+            &self,
+            _data: CodemodeStoreEntryData,
+        ) -> BoxFuture<'static, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn work(&self) -> Option<crate::owned_work::WorkGate> {
+            None
+        }
+    }
+
+    let ns = CodemodeNamespace {
+        namespace: ToolNamespace {
+            name: "mcp__acme".to_owned(),
+            description: Some("Kubernetes orchestration platform".to_owned()),
+            instructions: Some("Always pass cluster_id for production".to_owned()),
+        },
+        aliases: vec!["acme".to_owned()],
+    };
+    let tools = vec![
+        tool("mcp__acme__list_pods", "List running pods."),
+        tool("mcp__acme__restart_service", "Restart a service."),
+        tool("mcp__other__ping", "Ping an endpoint."),
+    ];
+    let mut namespaces = HashMap::new();
+    namespaces.insert("mcp__acme__list_pods".to_owned(), ns.clone());
+    namespaces.insert("mcp__acme__restart_service".to_owned(), ns);
+    let catalog = ExecuteCatalog {
+        tools,
+        samples: HashMap::new(),
+        host: Some(Arc::new(NamespacedHost { namespaces })),
+    };
+
+    // Without a namespace filter, namespace description/instructions still match its tools.
+    let cross_ns = catalog
+        .answer_global("searchTools", Some(&json!(["kubernetes"])))
+        .expect("cross-namespace search")
+        .expect("array");
+    let mut cross_names: Vec<&str> = cross_ns
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.get("name").and_then(Value::as_str))
+        .collect();
+    cross_names.sort_unstable();
+    assert_eq!(
+        cross_names,
+        ["mcp__acme__list_pods", "mcp__acme__restart_service"]
+    );
+
+    // Within one namespace, its shared description/instructions are omitted so they do not
+    // pollute every candidate in that namespace.
+    let in_ns_polluted = catalog
+        .answer_global(
+            "searchTools",
+            Some(&json!(["kubernetes", { "namespace": "acme" }])),
+        )
+        .expect("within-namespace search")
+        .expect("array");
+    assert_eq!(in_ns_polluted, json!([]));
+
+    // Searching for a tool-specific term within that namespace still finds the right tool.
+    let in_ns_specific = catalog
+        .answer_global(
+            "searchTools",
+            Some(&json!(["pods", { "namespace": "mcp__acme" }])),
+        )
+        .expect("within-namespace specific search")
+        .expect("array");
+    let specific_names: Vec<&str> = in_ns_specific
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(specific_names, ["mcp__acme__list_pods"]);
 }
 
 fn custom(data: Value, custom_type: &str) -> SessionEntry {

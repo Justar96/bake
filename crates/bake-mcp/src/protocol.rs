@@ -1,10 +1,12 @@
-//! The MCP shapes this client reads and writes: protocol versions, the
-//! initialize result, tools, tool results, and resources.
+//! The MCP shapes this client reads and writes: protocol versions, protocol
+//! mode, the initialize result, tools, tool results, and resources.
 //!
 //! Ported from Pi's `packages/mcp/src/protocol/types.ts` and the result checks
-//! of `src/client.ts` (v1.3.0). Each type keeps the server's whole JSON object
-//! next to the fields this client checks, so later layers (tool adapters,
-//! content conversion) read what the server sent rather than a lossy copy.
+//! of `src/client.ts` (v1.3.0; stateless 2026-07-28 revision ported from Pi
+//! v1.12.0, `145f6b3a1f9239e82e587ad60a17290227ae1b55`). Each type keeps the
+//! server's whole JSON object next to the fields this client checks, so later
+//! layers (tool adapters, content conversion) read what the server sent rather
+//! than a lossy copy.
 
 use std::fmt;
 
@@ -12,16 +14,17 @@ use serde_json::{Map, Value};
 
 use crate::jsonrpc::preview;
 
-/// A protocol revision this client negotiates with `initialize`.
+/// A protocol revision this client speaks.
 ///
-/// These are the handshake-based ("legacy") revisions Pi v1.3.0 accepts.
-/// The stateless 2026-07-28 revision, which replaces `initialize` with
-/// per-request metadata and `server/discover`, is not implemented; a server
-/// that speaks only that revision rejects `initialize`, and the client reports
-/// the server's error.
+/// [`ProtocolVersion::SUPPORTED`] lists the handshake-based revisions
+/// negotiated with `initialize`. [`ProtocolVersion::V2026_07_28`]
+/// ([`ProtocolVersion::STATELESS`]) is the stateless revision, which replaces
+/// `initialize` with `server/discover` and per-request `_meta`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProtocolVersion {
+    /// `2026-07-28`, the stateless protocol revision.
+    V2026_07_28,
     /// `2025-11-25`, the latest handshake-based revision.
     V2025_11_25,
     /// `2025-06-18`.
@@ -33,12 +36,16 @@ pub enum ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// The version the client requests by default.
+    /// The version the client requests by default in `initialize`.
     pub const LATEST: Self = Self::V2025_11_25;
 
-    /// Every version the client accepts from a server, newest first. Servers
-    /// that do not support the requested version answer with their own, so
-    /// older ones stay accepted (Pi's `SUPPORTED_PROTOCOL_VERSIONS`).
+    /// The stateless protocol revision (`2026-07-28`).
+    pub const STATELESS: Self = Self::V2026_07_28;
+
+    /// Every handshake-based version the client accepts from a server, newest
+    /// first. Servers that do not support the requested version answer with
+    /// their own, so older ones stay accepted (Pi's
+    /// `SUPPORTED_PROTOCOL_VERSIONS`).
     pub const SUPPORTED: [Self; 4] = [
         Self::V2025_11_25,
         Self::V2025_06_18,
@@ -49,6 +56,7 @@ impl ProtocolVersion {
     /// The version's wire string.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::V2026_07_28 => "2026-07-28",
             Self::V2025_11_25 => "2025-11-25",
             Self::V2025_06_18 => "2025-06-18",
             Self::V2025_03_26 => "2025-03-26",
@@ -56,8 +64,17 @@ impl ProtocolVersion {
         }
     }
 
-    /// The supported version with this wire string.
+    /// Whether this is the stateless protocol revision (`2026-07-28`).
+    pub fn is_stateless(self) -> bool {
+        self == Self::V2026_07_28
+    }
+
+    /// The supported version with this wire string, including the stateless
+    /// revision (`2026-07-28`).
     pub fn parse(text: &str) -> Option<Self> {
+        if text == Self::V2026_07_28.as_str() {
+            return Some(Self::V2026_07_28);
+        }
         Self::SUPPORTED
             .into_iter()
             .find(|version| version.as_str() == text)
@@ -65,6 +82,44 @@ impl ProtocolVersion {
 }
 
 impl fmt::Display for ProtocolVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a client picks the protocol revision (Pi's `McpProtocolMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProtocolMode {
+    /// `initialize` first, as servers of every earlier revision expect; fall
+    /// back to `server/discover` for the stateless revision when the server
+    /// rejects `initialize` or answers it with `2026-07-28`.
+    #[default]
+    Auto,
+    /// Speak only the stateless `2026-07-28` revision (`server/discover`).
+    Stateless,
+}
+
+impl ProtocolMode {
+    /// The mode's wire/config string (`"auto"` or `"2026-07-28"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Stateless => ProtocolVersion::STATELESS.as_str(),
+        }
+    }
+
+    /// Parse `"auto"` or `"2026-07-28"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "2026-07-28" => Some(Self::Stateless),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ProtocolMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -109,6 +164,10 @@ pub struct ServerCapabilities {
 }
 
 impl ServerCapabilities {
+    pub(crate) fn from_raw(raw: Map<String, Value>) -> Self {
+        Self { raw }
+    }
+
     /// The server's `tools` capability, if it declared one. Pi's coding agent
     /// lists tools only when it is present: servers without it (prompts or
     /// resources only) need not answer `tools/list`.
@@ -543,10 +602,23 @@ mod tests {
     fn versions_round_trip_and_unknown_ones_are_refused() {
         for version in ProtocolVersion::SUPPORTED {
             assert_eq!(ProtocolVersion::parse(version.as_str()), Some(version));
+            assert!(!version.is_stateless());
         }
-        assert_eq!(ProtocolVersion::parse("2026-07-28"), None);
+        assert_eq!(
+            ProtocolVersion::parse("2026-07-28"),
+            Some(ProtocolVersion::V2026_07_28)
+        );
+        assert_eq!(ProtocolVersion::STATELESS, ProtocolVersion::V2026_07_28);
+        assert!(ProtocolVersion::STATELESS.is_stateless());
         assert_eq!(ProtocolVersion::parse("1999-01-01"), None);
         assert_eq!(ProtocolVersion::LATEST.as_str(), "2025-11-25");
+        assert_eq!(ProtocolMode::default(), ProtocolMode::Auto);
+        assert_eq!(ProtocolMode::parse("auto"), Some(ProtocolMode::Auto));
+        assert_eq!(
+            ProtocolMode::parse("2026-07-28"),
+            Some(ProtocolMode::Stateless)
+        );
+        assert_eq!(ProtocolMode::parse("2025-11-25"), None);
     }
 
     #[test]

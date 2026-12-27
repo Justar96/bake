@@ -1,7 +1,7 @@
 //! The commands a live session runs: `/model`, `/thinking`, `/permission`,
-//! `/settings`, `/session`, `/name`, `/new`, `/resume`, `/tree`, `/fork`,
-//! `/clone`, `/compact`, `/login`, `/logout`, `/refresh-models`,
-//! `/changelog`, `/share`, and `/bug`.
+//! `/settings`, `/session`, `/mcp`, `/name`, `/new`, `/resume`, `/tree`,
+//! `/fork`, `/clone`, `/compact`, `/login`, `/logout`, `/refresh-models`,
+//! `/changelog`, `/share`, `/bug`, `/telecom`, and `/spawn`.
 //!
 //! `/permission [preset]` is Bake's own command: a preset named exactly
 //! switches the session at once and answers `preset NAME`; an unknown name
@@ -120,9 +120,13 @@ use bake_coding_agent::cliproxyapi::{
     CLIPROXYAPI_ID, ConfigureCliProxyError, LoginPrompt, LoginPromptKind, check_cli_proxy_login,
     cli_proxy_models_in_use,
 };
+use bake_coding_agent::mcp::{
+    McpExposure, McpProtocolMode, McpServerReport, McpServerState, McpServers, OAUTH_DEFERRED,
+};
 use bake_coding_agent::session::SessionManager;
 use bake_coding_agent::session::search::{NameFilter, QueryError, SessionSearchIndex, SortMode};
 use bake_coding_agent::settings::Settings;
+use bake_coding_agent::tools::codemode::CODEMODE_TOOL_NAME;
 use bake_tui_view::copy;
 use bake_tui_view::dialog::{
     BranchSummaryChoice, DialogAnswer, DialogKind, DialogRequest, FieldDialog, InfoDialog,
@@ -144,6 +148,7 @@ pub const COMMANDS: &[&str] = &[
     "logout",
     "refresh-models",
     "session",
+    "mcp",
     "name",
     "new",
     "resume",
@@ -482,7 +487,7 @@ pub fn refuse_argument(name: &str, argument: &str) -> Option<String> {
         "session" if !argument.is_empty() && !argument.eq_ignore_ascii_case("context") => {
             Some("Usage: /session [context]; your draft is kept.".into())
         }
-        "refresh-models" | "settings" | "new" | "resume" | "tree" | "fork" | "clone"
+        "refresh-models" | "settings" | "mcp" | "new" | "resume" | "tree" | "fork" | "clone"
         | "changelog" | "share"
             if !argument.is_empty() =>
         {
@@ -512,6 +517,7 @@ pub async fn run(name: &str, argument: String, mut context: Context) -> Outcome 
                 session_context(&mut context).await
             }
         }
+        "mcp" => mcp_info(&mut context).await,
         "name" => name_session(&mut context, &argument).await,
         "new" => new_session(&context).await,
         "resume" => resume(&mut context).await,
@@ -1056,6 +1062,183 @@ fn session_context_dialog(report: &SessionContextReport) -> InfoDialog {
 
     InfoDialog {
         title: "Session context".into(),
+        lines,
+    }
+}
+
+/// `/mcp`: read-only sheet of configured MCP servers, their transport,
+/// protocol, exposure, published tool counts, and any non-declarable tools or
+/// sanitized status notes. Never prints credentials, headers, env values, or
+/// raw server stderr.
+async fn mcp_info(context: &mut Context) -> Outcome {
+    let reports = context
+        .session
+        .mcp_servers()
+        .map(McpServers::reports)
+        .unwrap_or_default();
+    let codemode_active = if reports.is_empty() {
+        false
+    } else {
+        let session = Arc::clone(&context.session);
+        tokio::task::spawn_blocking(move || {
+            session
+                .inspect_context()
+                .map(|report| {
+                    report
+                        .direct_tools
+                        .iter()
+                        .any(|name| name == CODEMODE_TOOL_NAME)
+                })
+                .unwrap_or_else(|_| session.tool_active(CODEMODE_TOOL_NAME))
+        })
+        .await
+        .unwrap_or_else(|_| context.session.tool_active(CODEMODE_TOOL_NAME))
+    };
+    context
+        .ask(DialogKind::Info(mcp_dialog(&reports, codemode_active)))
+        .await;
+    Ok(Done::Quiet)
+}
+
+fn mcp_state_summary(state: &McpServerState) -> &'static str {
+    match state {
+        McpServerState::Disabled => "disabled",
+        McpServerState::Connecting => "connecting",
+        McpServerState::Connected {
+            refresh_error: Some(_),
+            ..
+        } => "connected (refresh failed)",
+        McpServerState::Connected { .. } => "connected",
+        McpServerState::Refused { .. } => "refused",
+        McpServerState::Failed { .. } => "failed",
+        McpServerState::Disconnected { .. } => "disconnected",
+        McpServerState::Stopping { .. } => "stopping",
+        McpServerState::Closed => "closed",
+        _ => "unknown",
+    }
+}
+
+fn mcp_protocol_summary(report: &McpServerReport) -> String {
+    if matches!(report.state, McpServerState::Connected { .. })
+        && let Some(version) = report.protocol_version.as_deref()
+    {
+        let version = plain_safe_name(version);
+        return match report.configured_protocol {
+            McpProtocolMode::Stateless2026_07_28 => format!("{version} (forced)"),
+            McpProtocolMode::Auto => version,
+        };
+    }
+    match report.configured_protocol {
+        McpProtocolMode::Auto => "auto".to_owned(),
+        McpProtocolMode::Stateless2026_07_28 => "2026-07-28".to_owned(),
+    }
+}
+
+fn mcp_exposure_summary(report: &McpServerReport) -> String {
+    let base = match report.exposure {
+        McpExposure::Direct => "direct",
+        McpExposure::Codemode => "codemode",
+        McpExposure::Hidden => "hidden",
+    };
+    if report.trust_read_only {
+        format!("{base}, trustReadOnly")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn mcp_tools_summary(direct: usize, codemode_only: usize) -> String {
+    match (direct, codemode_only) {
+        (0, 0) => "none".to_owned(),
+        (d, 0) => format!("{d} direct"),
+        (0, c) => format!("{c} codemode-only"),
+        (d, c) => format!("{d} direct, {c} codemode-only"),
+    }
+}
+
+fn mcp_dialog(reports: &[McpServerReport], codemode_active: bool) -> InfoDialog {
+    let field = |label: &str, value: String| InfoLine::Field {
+        label: label.into(),
+        value,
+    };
+
+    if reports.is_empty() {
+        return InfoDialog {
+            title: "MCP servers".into(),
+            lines: vec![
+                InfoLine::Heading("No MCP servers configured".into()),
+                field(
+                    "Note",
+                    "Configure servers in mcp.json in your Bake home (see `bake docs mcp`).".into(),
+                ),
+            ],
+        };
+    }
+
+    let mut lines = Vec::new();
+    for (index, report) in reports.iter().enumerate() {
+        if index > 0 {
+            lines.push(InfoLine::Blank);
+        }
+        lines.push(InfoLine::Heading(format!(
+            "{} · {}",
+            plain_safe_name(&report.name),
+            mcp_state_summary(&report.state),
+        )));
+        lines.push(field("Transport", report.transport.to_owned()));
+        lines.push(field("Protocol", mcp_protocol_summary(report)));
+        lines.push(field("Exposure", mcp_exposure_summary(report)));
+
+        if matches!(report.state, McpServerState::Connected { .. }) {
+            lines.push(field(
+                "Tools",
+                mcp_tools_summary(report.direct_tools, report.codemode_only_tools),
+            ));
+            if report.has_resources {
+                lines.push(field("Resources", "yes".into()));
+            }
+        }
+
+        if !report.non_declarable_tools.is_empty() {
+            let tools = format_tool_list(&report.non_declarable_tools);
+            let routing = if codemode_active {
+                "routed to codemode"
+            } else {
+                "omitted while codemode is off"
+            };
+            lines.push(field(
+                "Note",
+                format!("Non-declarable input schemas ({tools}); {routing}."),
+            ));
+        }
+
+        match &report.state {
+            McpServerState::Failed { error } | McpServerState::Disconnected { error }
+                if error.ends_with(OAUTH_DEFERRED) =>
+            {
+                lines.push(field("Status", format!("{OAUTH_DEFERRED}.")));
+            }
+            McpServerState::Connected {
+                refresh_error: Some(_),
+                ..
+            } => {
+                lines.push(field(
+                    "Status",
+                    "Tool refresh failed; using previous tool list.".into(),
+                ));
+            }
+            McpServerState::Refused { .. } => {
+                lines.push(field(
+                    "Status",
+                    "Server was refused by policy or configuration check.".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    InfoDialog {
+        title: "MCP servers".into(),
         lines,
     }
 }
@@ -2331,6 +2514,250 @@ mod tests {
         assert!(
             text.contains("1-"),
             "long list on narrow screen should show scroll window:\n{text}"
+        );
+
+        let before = state.dialog.as_ref().expect("dialog").top;
+        update(&mut state, Msg::Key(KeyInput::plain(Key::Down)));
+        let after = state.dialog.as_ref().expect("dialog").top;
+        assert!(after > before, "Down should scroll the bounded InfoDialog");
+    }
+
+    #[test]
+    fn mcp_command_accepts_no_arguments() {
+        assert_eq!(parse("/mcp"), Some(("mcp", String::new())));
+        assert_eq!(parse(" /mcp "), Some(("mcp", String::new())));
+        assert_eq!(refuse_argument("mcp", ""), None);
+        assert_eq!(
+            refuse_argument("mcp", "status").as_deref(),
+            Some("/mcp takes no argument; your draft is kept.")
+        );
+    }
+
+    #[test]
+    fn mcp_dialog_shows_empty_state_with_config_pointer() {
+        let dialog = mcp_dialog(&[], true);
+        assert_eq!(dialog.title, "MCP servers");
+        assert!(
+            dialog
+                .lines
+                .contains(&InfoLine::Heading("No MCP servers configured".into()))
+        );
+        assert!(dialog.lines.iter().any(|line| matches!(
+            line,
+            InfoLine::Field { value, .. }
+                if value.contains("mcp.json") && value.contains("bake docs mcp")
+        )));
+    }
+
+    #[test]
+    fn mcp_dialog_formats_servers_and_sanitizes_untrusted_fields() {
+        let reports = vec![
+            McpServerReport {
+                name: "mongo\x1b[31m\u{202e}".into(),
+                state: McpServerState::Connected {
+                    tools: 5,
+                    generation: 1,
+                    refresh_error: None,
+                },
+                transport: "http",
+                configured_protocol: McpProtocolMode::Auto,
+                protocol_version: Some("2025-11-25".into()),
+                exposure: McpExposure::Direct,
+                trust_read_only: true,
+                direct_tools: 3,
+                codemode_only_tools: 2,
+                has_resources: true,
+                non_declarable_tools: vec!["$vectorSearch".into(), "bad\x07\ntool".into()],
+            },
+            McpServerReport {
+                name: "stateless".into(),
+                state: McpServerState::Connected {
+                    tools: 4,
+                    generation: 2,
+                    refresh_error: Some("SECRET_STDERR_LINE".into()),
+                },
+                transport: "stdio",
+                configured_protocol: McpProtocolMode::Stateless2026_07_28,
+                protocol_version: Some("2026-07-28".into()),
+                exposure: McpExposure::Codemode,
+                trust_read_only: false,
+                direct_tools: 0,
+                codemode_only_tools: 4,
+                has_resources: false,
+                non_declarable_tools: vec![],
+            },
+            McpServerReport {
+                name: "oauth-srv".into(),
+                state: McpServerState::Failed {
+                    error: format!("SECRET_HEADER_LEAK; {OAUTH_DEFERRED}"),
+                },
+                transport: "http",
+                configured_protocol: McpProtocolMode::Auto,
+                protocol_version: None,
+                exposure: McpExposure::Direct,
+                trust_read_only: false,
+                direct_tools: 0,
+                codemode_only_tools: 0,
+                has_resources: false,
+                non_declarable_tools: vec![],
+            },
+            McpServerReport {
+                name: "refused-srv".into(),
+                state: McpServerState::Refused {
+                    reason: "PRIVATE_POLICY_DETAIL".into(),
+                },
+                transport: "stdio",
+                configured_protocol: McpProtocolMode::Stateless2026_07_28,
+                protocol_version: None,
+                exposure: McpExposure::Hidden,
+                trust_read_only: false,
+                direct_tools: 0,
+                codemode_only_tools: 0,
+                has_resources: false,
+                non_declarable_tools: vec![],
+            },
+        ];
+
+        let dialog = mcp_dialog(&reports, true);
+        assert_eq!(dialog.title, "MCP servers");
+        assert!(dialog.lines.contains(&InfoLine::Heading(
+            "mongo\\u{1b}[31m\\u{202e} · connected".into()
+        )));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Transport".into(),
+            value: "http".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Protocol".into(),
+            value: "2025-11-25".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Exposure".into(),
+            value: "direct, trustReadOnly".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Tools".into(),
+            value: "3 direct, 2 codemode-only".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Resources".into(),
+            value: "yes".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Note".into(),
+            value: "Non-declarable input schemas ($vectorSearch, bad\\u{7}\\u{a}tool); routed to codemode.".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Heading(
+            "stateless · connected (refresh failed)".into()
+        )));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Protocol".into(),
+            value: "2026-07-28 (forced)".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Tools".into(),
+            value: "4 codemode-only".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Status".into(),
+            value: "Tool refresh failed; using previous tool list.".into(),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Status".into(),
+            value: format!("{OAUTH_DEFERRED}."),
+        }));
+        assert!(dialog.lines.contains(&InfoLine::Field {
+            label: "Status".into(),
+            value: "Server was refused by policy or configuration check.".into(),
+        }));
+
+        // Never leak raw stderr, headers, or refusal details.
+        let rendered_values: String = dialog
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                InfoLine::Heading(text) => Some(text.as_str()),
+                InfoLine::Field { value, .. } => Some(value.as_str()),
+                InfoLine::Blank => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rendered_values.contains("SECRET_STDERR_LINE"));
+        assert!(!rendered_values.contains("SECRET_HEADER_LEAK"));
+        assert!(!rendered_values.contains("PRIVATE_POLICY_DETAIL"));
+
+        // With codemode off, non-declarable tools note states they are omitted.
+        let dialog_no_codemode = mcp_dialog(&reports[..1], false);
+        assert!(dialog_no_codemode.lines.contains(&InfoLine::Field {
+            label: "Note".into(),
+            value: "Non-declarable input schemas ($vectorSearch, bad\\u{7}\\u{a}tool); omitted while codemode is off.".into(),
+        }));
+        assert_eq!(mcp_tools_summary(0, 0), "none");
+        assert_eq!(mcp_tools_summary(4, 0), "4 direct");
+    }
+
+    #[test]
+    fn mcp_dialog_renders_and_scrolls_on_narrow_screen() {
+        use bake_tui_view::activity::Tones;
+        use bake_tui_view::frame::FrameStyle;
+        use bake_tui_view::keys::{Key, KeyInput};
+        use bake_tui_view::state::{Msg, State, update};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let reports: Vec<McpServerReport> = (0..6)
+            .map(|i| McpServerReport {
+                name: format!("server-{i:02}"),
+                state: McpServerState::Connected {
+                    tools: 3,
+                    generation: 1,
+                    refresh_error: None,
+                },
+                transport: if i % 2 == 0 { "stdio" } else { "http" },
+                configured_protocol: McpProtocolMode::Auto,
+                protocol_version: Some("2026-07-28".into()),
+                exposure: McpExposure::Direct,
+                trust_read_only: false,
+                direct_tools: 2,
+                codemode_only_tools: 1,
+                has_resources: true,
+                non_declarable_tools: vec![format!("tool_{i:02}")],
+            })
+            .collect();
+
+        let mut state = State::live(FrameStyle::default(), Tones::None, Vec::new());
+        update(
+            &mut state,
+            Msg::Runtime(RuntimeUpdate::Dialog(Some(DialogRequest {
+                id: 1,
+                kind: DialogKind::Info(mcp_dialog(&reports, true)),
+            }))),
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 16)).expect("terminal");
+        terminal
+            .draw(|frame| bake_tui_view::render::render(&mut state, frame))
+            .expect("draw");
+        if let Some(token) = state.approval_drawn() {
+            update(&mut state, Msg::ApprovalArmed(token));
+        }
+        terminal
+            .draw(|frame| bake_tui_view::render::render(&mut state, frame))
+            .expect("draw armed");
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("MCP servers"), "{text}");
+        assert!(text.contains("server-00"), "{text}");
+        assert!(
+            text.contains("1-"),
+            "long server list on narrow screen should show scroll window:\n{text}"
         );
 
         let before = state.dialog.as_ref().expect("dialog").top;

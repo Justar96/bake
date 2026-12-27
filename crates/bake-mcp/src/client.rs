@@ -1,7 +1,11 @@
 //! The MCP client: one connection's requests, responses, notifications, and
 //! shutdown, run by a driver task the client owns.
 //!
-//! Ported from Pi's `McpClient` (`packages/mcp/src/client.ts`, v1.3.0). Pi
+//! Ported from Pi's `McpClient` (`packages/mcp/src/client.ts`, v1.3.0;
+//! stateless `2026-07-28` revision, `server/discover`, `x-mcp-header` tool
+//! header bindings, multi-round-trip `input_required`, `subscriptions/listen`,
+//! and string-echoed numeric request ID matching updated from Pi v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`). Pi
 //! keeps its pending requests in maps that transport callbacks update. Here a
 //! single driver task owns every piece of connection state (the pending
 //! requests, the outgoing queue, both transport halves) and the
@@ -77,10 +81,17 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::http_headers::{
+    ToolHeaderBinding, ToolHeaderBindings, tool_header_bindings, tool_param_headers,
+};
 use crate::jsonrpc::{self, Incoming, JsonRpcError, Outcome, RequestId, error_codes, preview};
 use crate::protocol::{
-    self, CallToolResult, Implementation, InitializeRejection, InitializeResult, ProtocolVersion,
-    ReadResourceResult, Resource, ResourceKind, ResourcesPage, Tool, ToolsPage,
+    self, CallToolResult, Implementation, InitializeRejection, InitializeResult, ProtocolMode,
+    ProtocolVersion, ReadResourceResult, Resource, ResourceKind, ResourcesPage, Tool, ToolsPage,
+};
+use crate::stateless::{
+    self, HEADER_MISMATCH_ERROR_CODE, STATELESS_ERROR_CODES, StatelessRequestMeta, StatelessResult,
+    SubscriptionFilter,
 };
 use crate::transport::{DEFAULT_MAX_MESSAGE_BYTES, MessageReceiver, MessageSender, ReceiveError};
 
@@ -88,6 +99,14 @@ use crate::transport::{DEFAULT_MAX_MESSAGE_BYTES, MessageReceiver, MessageSender
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a shutdown may spend writing queued messages and closing.
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounds `server/discover` after a generic `initialize` rejection
+/// (Pi's `DISCOVER_AFTER_INITIALIZE_TIMEOUT_MS`).
+const DISCOVER_AFTER_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum rounds of `input_required` before a stateless request fails
+/// (Pi's `MAX_INPUT_ROUNDS`).
+const MAX_INPUT_ROUNDS: usize = 16;
+/// Methods whose results may ask for input in MCP `2026-07-28`.
+const INPUT_METHODS: [&str; 3] = [TOOLS_CALL, RESOURCES_READ, "prompts/get"];
 const CANCELLED_REASON: &str = "Request cancelled";
 /// Pi's reason for a timed-out request.
 const TIMED_OUT_REASON: &str = "Request timed out";
@@ -150,9 +169,15 @@ pub struct ClientOptions {
     /// The version requested in `initialize`. Default:
     /// [`ProtocolVersion::LATEST`].
     pub protocol_version: ProtocolVersion,
+    /// How the client picks the protocol revision. Default:
+    /// [`ProtocolMode::Auto`].
+    pub protocol: ProtocolMode,
     /// Each request's deadline, covering the wait for a permit and for the
     /// response; `None` waits without one. Default: 30 s, as Pi.
     pub request_timeout: Option<Duration>,
+    /// Deadline of the request that opens the connection (`initialize` or
+    /// `server/discover`). When `None`, [`Self::request_timeout`] applies.
+    pub connect_timeout: Option<Duration>,
     /// How long a shutdown may spend writing queued messages and closing the
     /// sender before it drops them. Default: 2 s.
     pub shutdown_timeout: Duration,
@@ -166,10 +191,16 @@ impl ClientOptions {
         Self {
             client_info,
             protocol_version: ProtocolVersion::LATEST,
+            protocol: ProtocolMode::Auto,
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            connect_timeout: None,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             limits: Limits::default(),
         }
+    }
+
+    fn effective_connect_timeout(&self) -> Option<Duration> {
+        self.connect_timeout.or(self.request_timeout)
     }
 
     /// Check that every capacity fits Tokio's channels and semaphores
@@ -197,6 +228,7 @@ impl ClientOptions {
         let now = Instant::now();
         let durations = [
             ("request_timeout", self.request_timeout),
+            ("connect_timeout", self.connect_timeout),
             ("shutdown_timeout", Some(self.shutdown_timeout)),
         ];
         for (field, value) in durations {
@@ -457,15 +489,46 @@ pub enum ConnectError {
     /// [`Connecting::initialize`] was already called on this connection, or
     /// the connection was already handed to a client.
     AlreadyAttempted,
-    /// `initialize` or `notifications/initialized` failed. A server that
-    /// speaks only MCP 2026-07-28 answers `initialize` with a
-    /// [`RequestError::Server`] error, whose data names its versions.
+    /// `initialize`, `server/discover`, or `notifications/initialized` failed.
     Initialize(RequestError),
+    /// `initialize` was rejected and the fallback `server/discover` on the
+    /// same connection failed too (Pi's `McpInitializeRejectedError`). Some
+    /// stdio servers that only speak the stateless revision exit after
+    /// rejecting `initialize`; starting a new process with
+    /// [`ProtocolMode::Stateless`] may still succeed.
+    InitializeRejected {
+        /// Why `initialize` was rejected.
+        rejection: Box<ConnectError>,
+        /// Why `server/discover` failed.
+        discover_error: Box<ConnectError>,
+        /// Whether `server/discover` timed out.
+        discover_timed_out: bool,
+    },
     /// The server selected a protocol version this client does not support.
     UnsupportedProtocolVersion {
         /// The server's version, shortened.
         selected: String,
     },
+}
+
+impl ConnectError {
+    /// Whether `initialize` was rejected and fallback `server/discover` failed
+    /// too.
+    pub fn is_initialize_rejected(&self) -> bool {
+        matches!(self, Self::InitializeRejected { .. })
+    }
+}
+
+fn is_stateless_rejection_error(error: &ConnectError) -> bool {
+    match error {
+        ConnectError::UnsupportedProtocolVersion { selected } => {
+            selected == ProtocolVersion::STATELESS.as_str()
+        }
+        ConnectError::Initialize(RequestError::Server { error, .. }) => {
+            STATELESS_ERROR_CODES.contains(&error.code)
+        }
+        _ => false,
+    }
 }
 
 impl fmt::Display for ConnectError {
@@ -477,6 +540,22 @@ impl fmt::Display for ConnectError {
                 "MCP initialization was already attempted on this connection; start a new one",
             ),
             Self::Initialize(error) => write!(f, "MCP initialization failed: {error}"),
+            Self::InitializeRejected {
+                rejection,
+                discover_error,
+                ..
+            } => {
+                if is_stateless_rejection_error(rejection)
+                    && matches!(
+                        discover_error.as_ref(),
+                        Self::Initialize(RequestError::Server { .. })
+                    )
+                {
+                    write!(f, "{discover_error}")
+                } else {
+                    write!(f, "{rejection}")
+                }
+            }
             Self::UnsupportedProtocolVersion { selected } => write!(
                 f,
                 "the MCP server selected unsupported protocol version {selected:?}; this client supports {}",
@@ -493,6 +572,7 @@ impl std::error::Error for ConnectError {
         match self {
             Self::Initialize(error) => Some(error),
             Self::InvalidOptions(error) => Some(error),
+            Self::InitializeRejected { rejection, .. } => Some(rejection.as_ref()),
             _ => None,
         }
     }
@@ -533,6 +613,14 @@ pub enum Diagnostic {
     },
     /// A JSON-RPC error with a null id: the server could not read a message.
     ErrorWithoutId(JsonRpcError),
+    /// A tool was excluded on stateless HTTP because its `x-mcp-header`
+    /// annotation was invalid.
+    ExcludedTool {
+        /// The tool's name.
+        name: String,
+        /// Why the annotation was rejected.
+        reason: String,
+    },
 }
 
 impl fmt::Display for Diagnostic {
@@ -549,6 +637,9 @@ impl fmt::Display for Diagnostic {
                     f,
                     "the MCP server reported an error without a request id: {error}"
                 )
+            }
+            Self::ExcludedTool { name, reason } => {
+                write!(f, "Excluded MCP tool \"{name}\": {reason}")
             }
         }
     }
@@ -597,6 +688,115 @@ impl ToolListChanges {
     }
 }
 
+/// An open `subscriptions/listen` stream of a server on the stateless revision
+/// (MCP `2026-07-28`).
+#[derive(Debug)]
+pub struct McpSubscription {
+    notifications: SubscriptionFilter,
+    id: u64,
+    cancels: mpsc::UnboundedSender<Cancel>,
+    closed_connection: watch::Receiver<Option<CloseReason>>,
+    state: std::sync::Mutex<SubscriptionState>,
+    reply: Mutex<Option<oneshot::Receiver<Answer>>>,
+    result: watch::Sender<Option<Result<(), RequestError>>>,
+    result_rx: watch::Receiver<Option<Result<(), RequestError>>>,
+}
+
+#[derive(Debug)]
+struct SubscriptionState {
+    permit: Option<OwnedSemaphorePermit>,
+    closed_by_client: bool,
+}
+
+impl McpSubscription {
+    /// The notification types the server agreed to deliver.
+    pub fn notifications(&self) -> &SubscriptionFilter {
+        &self.notifications
+    }
+
+    /// End the subscription from the client side. Safe to call more than once.
+    pub fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed_by_client || self.result_rx.borrow().is_some() {
+            return;
+        }
+        state.closed_by_client = true;
+        let permit = state.permit.take();
+        let _ = self.cancels.send(Cancel {
+            id: self.id,
+            reason: CANCELLED_REASON,
+            _permit: permit,
+        });
+        self.result.send_replace(Some(Ok(())));
+    }
+
+    /// Wait until the subscription ends. Returns `Ok(())` when ended by the
+    /// server or by [`Self::close`], and `Err` when the connection or stream
+    /// failed.
+    pub async fn closed(&self) -> Result<(), RequestError> {
+        if let Some(outcome) = self.result_rx.borrow().clone() {
+            return outcome;
+        }
+        let mut reply_guard = self.reply.lock().await;
+        if let Some(outcome) = self.result_rx.borrow().clone() {
+            return outcome;
+        }
+        let mut result_rx = self.result_rx.clone();
+        if let Some(reply_rx) = reply_guard.as_mut() {
+            let outcome = tokio::select! {
+                biased;
+                res = result_rx.wait_for(Option::is_some) => {
+                    res.ok().and_then(|guard| guard.clone()).unwrap_or(Ok(()))
+                }
+                answer = reply_rx => {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = state.permit.take();
+                    let outcome = match answer {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(failure)) => {
+                            if state.closed_by_client {
+                                Ok(())
+                            } else {
+                                Err(failure.0)
+                            }
+                        }
+                        Err(_) => {
+                            if state.closed_by_client {
+                                Ok(())
+                            } else {
+                                Err(RequestError::Closed(
+                                    self.closed_connection
+                                        .borrow()
+                                        .clone()
+                                        .unwrap_or(CloseReason::DriverFailed),
+                                ))
+                            }
+                        }
+                    };
+                    self.result.send_replace(Some(outcome.clone()));
+                    outcome
+                }
+            };
+            *reply_guard = None;
+            return outcome;
+        }
+        let _ = result_rx.wait_for(Option::is_some).await;
+        result_rx.borrow().clone().unwrap_or(Ok(()))
+    }
+}
+
+impl Drop for McpSubscription {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// A connected MCP client.
 ///
 /// Requests take `&self` and may run concurrently, up to
@@ -607,6 +807,9 @@ impl ToolListChanges {
 pub struct McpClient {
     core: Core,
     server: InitializeResult,
+    stateless: bool,
+    meta: StatelessRequestMeta,
+    tool_headers: std::sync::Mutex<HashMap<String, Vec<ToolHeaderBinding>>>,
 }
 
 impl McpClient {
@@ -630,6 +833,7 @@ impl McpClient {
         options.validate().map_err(ConnectError::InvalidOptions)?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| ConnectError::NoRuntime)?;
         let limits = options.limits;
+        let sends_headers = sender.sends_headers();
         let (commands, command_receiver) = mpsc::channel(limits.max_pending_requests.get());
         // Unbounded only in type: each entry carries one of the
         // `max_pending_requests` permits.
@@ -646,6 +850,7 @@ impl McpClient {
             writing: None,
             queue: VecDeque::new(),
             pending: HashMap::new(),
+            subscriptions: HashMap::new(),
             cancelled: VecDeque::new(),
             commands: command_receiver,
             cancels: cancel_receiver,
@@ -671,6 +876,7 @@ impl McpClient {
             driver: Mutex::new(Some(task)),
             limits,
             request_timeout: options.request_timeout,
+            sends_headers,
         };
         Ok(Connecting {
             core: Some(core),
@@ -704,9 +910,15 @@ impl McpClient {
         Self::start(receiver, sender, options)?.initialize().await
     }
 
-    /// The server's initialize result.
+    /// The server's initialize result (or `server/discover` result on the
+    /// stateless revision).
     pub fn server(&self) -> &InitializeResult {
         &self.server
+    }
+
+    /// Whether this connection speaks the stateless `2026-07-28` revision.
+    pub fn is_stateless(&self) -> bool {
+        self.stateless
     }
 
     /// One page of `tools/list`, starting at `cursor`.
@@ -718,6 +930,10 @@ impl McpClient {
     /// limits. Like Pi's client it does not check the `tools` capability;
     /// callers that honor it check [`ServerCapabilities::tools`]
     /// first.
+    ///
+    /// On the stateless revision over HTTP, tools with invalid `x-mcp-header`
+    /// annotations are excluded (emitting [`Diagnostic::ExcludedTool`]) and
+    /// valid header bindings are cached for [`Self::call_tool`].
     ///
     /// [`ServerCapabilities::tools`]: crate::ServerCapabilities::tools
     pub async fn list_tools(&self) -> Result<Vec<Tool>, RequestError> {
@@ -743,7 +959,7 @@ impl McpClient {
             }
             tools.extend(page.tools);
             let Some(next) = page.next_cursor else {
-                return Ok(tools);
+                return Ok(self.filter_stateless_tools(tools));
             };
             if !cursors.insert(next.clone()) {
                 return Err(RequestError::RepeatedCursor {
@@ -759,13 +975,45 @@ impl McpClient {
         })
     }
 
+    fn filter_stateless_tools(&self, tools: Vec<Tool>) -> Vec<Tool> {
+        if !self.stateless || !self.core.sends_headers {
+            return tools;
+        }
+        let mut kept = Vec::with_capacity(tools.len());
+        let mut headers = HashMap::new();
+        for tool in tools {
+            match tool_header_bindings(tool.input_schema()) {
+                ToolHeaderBindings::Invalid(reason) => {
+                    self.core
+                        .emit_event(ClientEvent::Diagnostic(Diagnostic::ExcludedTool {
+                            name: tool.name().to_owned(),
+                            reason,
+                        }));
+                }
+                ToolHeaderBindings::Valid(bindings) => {
+                    if !bindings.is_empty() {
+                        headers.insert(tool.name().to_owned(), bindings);
+                    }
+                    kept.push(tool);
+                }
+            }
+        }
+        *self
+            .tool_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = headers;
+        kept
+    }
+
     async fn tools_page(&self, cursor: Option<&str>) -> Result<(ToolsPage, usize), RequestError> {
         let params = cursor.map(|cursor| {
             let mut params = Map::new();
             params.insert("cursor".into(), cursor.into());
             params
         });
-        let reply = self.core.request(TOOLS_LIST, params, true).await?;
+        let reply = self
+            .request_connected(TOOLS_LIST, params, Vec::new())
+            .await?;
         let page =
             protocol::tools_page(reply.result).map_err(|detail| RequestError::InvalidResult {
                 method: TOOLS_LIST,
@@ -827,8 +1075,7 @@ impl McpClient {
         let mut params = Map::new();
         params.insert("uri".into(), uri.into());
         let reply = self
-            .core
-            .request(RESOURCES_READ, Some(params), true)
+            .request_connected(RESOURCES_READ, Some(params), Vec::new())
             .await?;
         protocol::read_resource_result(reply.result).map_err(|detail| RequestError::InvalidResult {
             method: RESOURCES_READ,
@@ -892,7 +1139,7 @@ impl McpClient {
             params.insert("cursor".into(), cursor.into());
             params
         });
-        let reply = self.core.request(method, params, true).await?;
+        let reply = self.request_connected(method, params, Vec::new()).await?;
         let page = protocol::resources_page(kind, reply.result)
             .map_err(|detail| RequestError::InvalidResult { method, detail })?;
         Ok((page, reply.bytes))
@@ -900,6 +1147,11 @@ impl McpClient {
 
     /// Call a tool. A tool that fails reports
     /// [`CallToolResult::is_error`]; an `Err` is a protocol failure.
+    ///
+    /// On the stateless revision over HTTP, arguments marked with
+    /// `x-mcp-header` are mirrored into `Mcp-Param-*` headers; if the server
+    /// reports [`HEADER_MISMATCH_ERROR_CODE`] (`-32020`), tools are listed
+    /// again and the call is retried once.
     pub async fn call_tool(
         &self,
         name: &str,
@@ -907,19 +1159,132 @@ impl McpClient {
     ) -> Result<CallToolResult, RequestError> {
         let mut params = Map::new();
         params.insert("name".into(), name.into());
-        if let Some(arguments) = arguments {
-            params.insert("arguments".into(), Value::Object(arguments));
+        if let Some(arguments) = &arguments {
+            params.insert("arguments".into(), Value::Object(arguments.clone()));
         }
-        let reply = self.core.request(TOOLS_CALL, Some(params), true).await?;
+        let first = self
+            .call_tool_once(name, arguments.as_ref(), params.clone())
+            .await;
+        match first {
+            Err(RequestError::Server { ref error, .. })
+                if self.stateless && error.code == HEADER_MISMATCH_ERROR_CODE =>
+            {
+                self.list_tools().await?;
+                self.call_tool_once(name, arguments.as_ref(), params).await
+            }
+            other => other,
+        }
+    }
+
+    async fn call_tool_once(
+        &self,
+        name: &str,
+        arguments: Option<&Map<String, Value>>,
+        params: Map<String, Value>,
+    ) -> Result<CallToolResult, RequestError> {
+        let headers = if self.stateless && self.core.sends_headers {
+            let guard = self
+                .tool_headers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(name)
+                .map(|bindings| tool_param_headers(bindings, arguments))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let reply = self
+            .request_connected(TOOLS_CALL, Some(params), headers)
+            .await?;
         protocol::call_tool_result(reply.result).map_err(|detail| RequestError::InvalidResult {
             method: TOOLS_CALL,
             detail,
         })
     }
 
-    /// Send `ping` and wait for the answer.
+    /// Send `ping` and wait for the answer (`server/discover` on the stateless
+    /// revision, which has no `ping`).
     pub async fn ping(&self) -> Result<(), RequestError> {
-        self.core.request("ping", None, true).await.map(drop)
+        if self.stateless {
+            self.request_connected(SERVER_DISCOVER, None, Vec::new())
+                .await
+                .map(drop)
+        } else {
+            self.core.request("ping", None, true).await.map(drop)
+        }
+    }
+
+    /// Open a `subscriptions/listen` stream on the stateless revision.
+    ///
+    /// Resolves once the server acknowledges the subscription with
+    /// `notifications/subscriptions/acknowledged`.
+    pub async fn listen(
+        &self,
+        filter: SubscriptionFilter,
+    ) -> Result<McpSubscription, RequestError> {
+        if !self.stateless {
+            return Err(RequestError::InvalidResult {
+                method: SUBSCRIPTIONS_LISTEN,
+                detail: "subscriptions/listen needs a server on the stateless revision".into(),
+            });
+        }
+        let mut params = Map::new();
+        params.insert("notifications".into(), filter.to_value());
+        let params = stateless::with_stateless_meta(Some(params), &self.meta);
+        self.core.listen(params).await
+    }
+
+    async fn request_connected(
+        &self,
+        method: &'static str,
+        params: Option<Map<String, Value>>,
+        headers: Vec<(String, String)>,
+    ) -> Result<Reply, RequestError> {
+        if !self.stateless {
+            return self.core.request(method, params, true).await;
+        }
+        let mut input: Option<Map<String, Value>> = None;
+        for round in 0.. {
+            let mut attempt_params = params.clone().unwrap_or_default();
+            if let Some(extra) = input.take() {
+                for (key, value) in extra {
+                    attempt_params.insert(key, value);
+                }
+            }
+            let wire_params = stateless::with_stateless_meta(Some(attempt_params), &self.meta);
+            let reply = self
+                .core
+                .request_with(
+                    method,
+                    Some(wire_params),
+                    true,
+                    self.core.request_timeout,
+                    headers.clone(),
+                )
+                .await?;
+            let bytes = reply.bytes;
+            match stateless::read_stateless_result(method, reply.result) {
+                Err(detail) => {
+                    return Err(RequestError::InvalidResult { method, detail });
+                }
+                Ok(StatelessResult::Complete(result)) => {
+                    return Ok(Reply { result, bytes });
+                }
+                Ok(other) => {
+                    if round + 1 >= MAX_INPUT_ROUNDS {
+                        return Err(RequestError::InvalidResult {
+                            method,
+                            detail: format!(
+                                "MCP {method} still asks for input after {MAX_INPUT_ROUNDS} rounds"
+                            ),
+                        });
+                    }
+                    input = Some(answer_stateless_result(method, other)?);
+                }
+            }
+        }
+        unreachable!()
     }
 
     /// A handle that waits for tool list changes.
@@ -996,7 +1361,23 @@ impl Connecting {
                 let (Some(core), Some(events)) = (self.core.take(), self.events.take()) else {
                     return Err(ConnectError::AlreadyAttempted);
                 };
-                Ok((McpClient { core, server }, events))
+                let stateless = server.protocol_version.is_stateless();
+                let meta = StatelessRequestMeta {
+                    protocol_version: ProtocolVersion::STATELESS,
+                    client_info: self.options.client_info.clone(),
+                    client_capabilities: Map::new(),
+                    log_level: None,
+                };
+                Ok((
+                    McpClient {
+                        core,
+                        server,
+                        stateless,
+                        meta,
+                        tool_headers: std::sync::Mutex::new(HashMap::new()),
+                    },
+                    events,
+                ))
             }
             Err(error) => {
                 core.shutdown().await;
@@ -1023,6 +1404,52 @@ const TOOLS_CALL: &str = "tools/call";
 const RESOURCES_LIST: &str = "resources/list";
 const TEMPLATES_LIST: &str = "resources/templates/list";
 const RESOURCES_READ: &str = "resources/read";
+const SERVER_DISCOVER: &str = "server/discover";
+const SUBSCRIPTIONS_LISTEN: &str = "subscriptions/listen";
+
+fn answer_stateless_result(
+    method: &'static str,
+    result: StatelessResult,
+) -> Result<Map<String, Value>, RequestError> {
+    match result {
+        StatelessResult::Complete(_) => unreachable!(),
+        StatelessResult::Extension { result_type, .. } => Err(RequestError::InvalidResult {
+            method,
+            detail: format!("Unsupported MCP {method} result type: {result_type}"),
+        }),
+        StatelessResult::InputRequired {
+            input_requests,
+            request_state,
+        } => {
+            if !INPUT_METHODS.contains(&method) {
+                return Err(RequestError::InvalidResult {
+                    method,
+                    detail: format!("MCP {method} result asks for input, which it may not"),
+                });
+            }
+            let mut responses = Map::new();
+            for (key, request) in input_requests {
+                if request.method == "ping" {
+                    responses.insert(key, Value::Object(Map::new()));
+                } else {
+                    return Err(RequestError::InvalidResult {
+                        method,
+                        detail: format!(
+                            "MCP server asked for input this client does not provide: {}",
+                            request.method
+                        ),
+                    });
+                }
+            }
+            let mut next = Map::new();
+            next.insert("inputResponses".into(), Value::Object(responses));
+            if let Some(state) = request_state {
+                next.insert("requestState".into(), state.into());
+            }
+            Ok(next)
+        }
+    }
+}
 
 /// Pi's `withoutTemplates`: a server that answers `resources/templates/list`
 /// with `method not found` has no templates.
@@ -1053,10 +1480,103 @@ struct Core {
     driver: Mutex<Option<JoinHandle<()>>>,
     limits: Limits,
     request_timeout: Option<Duration>,
+    sends_headers: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RejectionKind {
+    Stateless,
+    Unknown,
 }
 
 impl Core {
+    fn emit_event(&self, event: ClientEvent) {
+        if self.commands.try_send(Command::Event(event)).is_err() {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     async fn initialize(&self, options: &ClientOptions) -> Result<InitializeResult, ConnectError> {
+        match options.protocol {
+            ProtocolMode::Stateless => {
+                self.discover(options, options.effective_connect_timeout())
+                    .await
+            }
+            ProtocolMode::Auto => self.initialize_or_discover(options).await,
+        }
+    }
+
+    async fn initialize_or_discover(
+        &self,
+        options: &ClientOptions,
+    ) -> Result<InitializeResult, ConnectError> {
+        let (error, transport_error) = match self.initialize_handshake(options).await {
+            Ok(result) => return Ok(result),
+            Err(failure) => *failure,
+        };
+        let rejection_kind = if transport_error {
+            None
+        } else {
+            match &error {
+                ConnectError::UnsupportedProtocolVersion { selected }
+                    if selected == ProtocolVersion::STATELESS.as_str() =>
+                {
+                    Some(RejectionKind::Stateless)
+                }
+                ConnectError::Initialize(RequestError::Server { error, .. }) => {
+                    if STATELESS_ERROR_CODES.contains(&error.code) {
+                        Some(RejectionKind::Stateless)
+                    } else {
+                        Some(RejectionKind::Unknown)
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some(rejection_kind) = rejection_kind else {
+            return Err(error);
+        };
+        let connect_timeout = options.effective_connect_timeout();
+        let discover_timeout = match rejection_kind {
+            RejectionKind::Stateless => connect_timeout,
+            RejectionKind::Unknown => match connect_timeout {
+                Some(t) => Some(t.min(DISCOVER_AFTER_INITIALIZE_TIMEOUT)),
+                None => Some(DISCOVER_AFTER_INITIALIZE_TIMEOUT),
+            },
+        };
+        match self.discover(options, discover_timeout).await {
+            Ok(result) => Ok(result),
+            Err(discover_error) => {
+                let answered = matches!(
+                    &discover_error,
+                    ConnectError::Initialize(RequestError::Server { .. })
+                );
+                let connection_lost = matches!(
+                    &discover_error,
+                    ConnectError::Initialize(RequestError::Closed(
+                        CloseReason::EndOfStream | CloseReason::Send { .. }
+                    ))
+                );
+                if rejection_kind == RejectionKind::Stateless && !answered && !connection_lost {
+                    return Err(discover_error);
+                }
+                let discover_timed_out = matches!(
+                    &discover_error,
+                    ConnectError::Initialize(RequestError::Timeout { .. })
+                );
+                Err(ConnectError::InitializeRejected {
+                    rejection: Box::new(error),
+                    discover_error: Box::new(discover_error),
+                    discover_timed_out,
+                })
+            }
+        }
+    }
+
+    async fn initialize_handshake(
+        &self,
+        options: &ClientOptions,
+    ) -> Result<InitializeResult, Box<(ConnectError, bool)>> {
         let mut params = Map::new();
         params.insert(
             "protocolVersion".into(),
@@ -1068,29 +1588,96 @@ impl Core {
         params.insert("capabilities".into(), Value::Object(Map::new()));
         params.insert("clientInfo".into(), options.client_info.to_value());
         let reply = self
-            .request("initialize", Some(params), false)
+            .request_raw(
+                "initialize",
+                Some(params),
+                false,
+                options.effective_connect_timeout(),
+                Vec::new(),
+            )
             .await
-            .map_err(ConnectError::Initialize)?;
+            .map_err(|failure| {
+                let (error, transport_error) = *failure;
+                Box::new((ConnectError::Initialize(error), transport_error))
+            })?;
         let result =
             protocol::initialize_result(reply.result).map_err(|rejection| match rejection {
-                InitializeRejection::Invalid(detail) => {
+                InitializeRejection::Invalid(detail) => Box::new((
                     ConnectError::Initialize(RequestError::InvalidResult {
                         method: "initialize",
                         detail: detail.into(),
-                    })
-                }
+                    }),
+                    false,
+                )),
                 InitializeRejection::UnsupportedVersion(selected) => {
-                    ConnectError::UnsupportedProtocolVersion { selected }
+                    Box::new((ConnectError::UnsupportedProtocolVersion { selected }, false))
                 }
             })?;
+        if result.protocol_version.is_stateless() {
+            return Err(Box::new((
+                ConnectError::UnsupportedProtocolVersion {
+                    selected: result.protocol_version.as_str().to_owned(),
+                },
+                false,
+            )));
+        }
+        self.commands
+            .send(Command::SetProtocolVersion(result.protocol_version))
+            .await
+            .map_err(|_| Box::new((ConnectError::Initialize(self.closed_error()), true)))?;
         let notification = jsonrpc::encode_notification("notifications/initialized", None);
         self.commands
             .send(Command::Notify {
                 bytes: notification,
             })
             .await
-            .map_err(|_| ConnectError::Initialize(self.closed_error()))?;
+            .map_err(|_| Box::new((ConnectError::Initialize(self.closed_error()), true)))?;
         Ok(result)
+    }
+
+    async fn discover(
+        &self,
+        options: &ClientOptions,
+        timeout: Option<Duration>,
+    ) -> Result<InitializeResult, ConnectError> {
+        self.commands
+            .send(Command::SetProtocolVersion(ProtocolVersion::STATELESS))
+            .await
+            .map_err(|_| ConnectError::Initialize(self.closed_error()))?;
+        let meta = StatelessRequestMeta {
+            protocol_version: ProtocolVersion::STATELESS,
+            client_info: options.client_info.clone(),
+            client_capabilities: Map::new(),
+            log_level: None,
+        };
+        let params = stateless::with_stateless_meta(None, &meta);
+        let reply = self
+            .request_with(SERVER_DISCOVER, Some(params), true, timeout, Vec::new())
+            .await
+            .map_err(ConnectError::Initialize)?;
+        let discover = stateless::validate_discover_result(reply.result).map_err(|detail| {
+            ConnectError::Initialize(RequestError::InvalidResult {
+                method: SERVER_DISCOVER,
+                detail,
+            })
+        })?;
+        if !discover
+            .supported_versions
+            .iter()
+            .any(|v| v == ProtocolVersion::STATELESS.as_str())
+        {
+            return Err(ConnectError::UnsupportedProtocolVersion {
+                selected: discover.supported_versions.join(", "),
+            });
+        }
+        Ok(InitializeResult {
+            protocol_version: ProtocolVersion::STATELESS,
+            capabilities: discover.capabilities,
+            server_info: discover
+                .server_info
+                .unwrap_or_else(|| Implementation::new("", "")),
+            instructions: discover.instructions,
+        })
     }
 
     async fn request(
@@ -1099,28 +1686,65 @@ impl Core {
         params: Option<Map<String, Value>>,
         cancellable: bool,
     ) -> Result<Reply, RequestError> {
+        self.request_with(
+            method,
+            params,
+            cancellable,
+            self.request_timeout,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn request_with(
+        &self,
+        method: &'static str,
+        params: Option<Map<String, Value>>,
+        cancellable: bool,
+        request_timeout: Option<Duration>,
+        headers: Vec<(String, String)>,
+    ) -> Result<Reply, RequestError> {
+        self.request_raw(method, params, cancellable, request_timeout, headers)
+            .await
+            .map_err(|failure| failure.0)
+    }
+
+    async fn request_raw(
+        &self,
+        method: &'static str,
+        params: Option<Map<String, Value>>,
+        cancellable: bool,
+        request_timeout: Option<Duration>,
+        headers: Vec<(String, String)>,
+    ) -> Result<Reply, Box<(RequestError, bool)>> {
         // `validate` checked the deadline was representable at start; one
         // that has become unrepresentable since waits without a deadline.
-        let deadline = self
-            .request_timeout
-            .and_then(|after| Instant::now().checked_add(after));
-        let timeout = || RequestError::Timeout {
-            method,
-            after: self.request_timeout.unwrap_or(Duration::ZERO),
+        let deadline = request_timeout.and_then(|after| Instant::now().checked_add(after));
+        let timeout = || {
+            Box::new((
+                RequestError::Timeout {
+                    method,
+                    after: request_timeout.unwrap_or(Duration::ZERO),
+                },
+                false,
+            ))
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let bytes = jsonrpc::encode_request(id, method, params);
         let limit = self.limits.max_message_bytes.get();
         if bytes.len() > limit {
-            return Err(RequestError::MessageTooLarge {
-                method,
-                size: bytes.len(),
-                limit,
-            });
+            return Err(Box::new((
+                RequestError::MessageTooLarge {
+                    method,
+                    size: bytes.len(),
+                    limit,
+                },
+                false,
+            )));
         }
         let permit = match until(deadline, self.permits.clone().acquire_owned()).await {
             None => return Err(timeout()),
-            Some(Err(_)) => return Err(self.closed_error()),
+            Some(Err(_)) => return Err(Box::new((self.closed_error(), true))),
             Some(Ok(permit)) => permit,
         };
         let (reply, receiver) = oneshot::channel();
@@ -1136,8 +1760,10 @@ impl Core {
             id,
             method,
             bytes,
+            headers,
             cancellable,
             reply,
+            subscription_ack: None,
         };
         // An unsent command is not in the channel (`send` is cancel-safe), so
         // a cancellation for it names an id the driver never saw.
@@ -1145,7 +1771,7 @@ impl Core {
             None => return Err(timeout()),
             Some(Err(_)) => {
                 guard.armed = false;
-                return Err(self.closed_error());
+                return Err(Box::new((self.closed_error(), true)));
             }
             Some(Ok(())) => {}
         }
@@ -1156,9 +1782,97 @@ impl Core {
             }
             Some(answer) => {
                 guard.armed = false;
-                answer.unwrap_or_else(|_| Err(self.closed_error()))
+                answer.unwrap_or_else(|_| Err(Box::new((self.closed_error(), true))))
             }
         }
+    }
+
+    async fn listen(&self, params: Map<String, Value>) -> Result<McpSubscription, RequestError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let bytes = jsonrpc::encode_request(id, SUBSCRIPTIONS_LISTEN, Some(params));
+        let limit = self.limits.max_message_bytes.get();
+        if bytes.len() > limit {
+            return Err(RequestError::MessageTooLarge {
+                method: SUBSCRIPTIONS_LISTEN,
+                size: bytes.len(),
+                limit,
+            });
+        }
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| self.closed_error())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        let mut guard = RequestGuard {
+            id,
+            cancels: &self.cancels,
+            permit: Some(permit),
+            receiver: Some(reply_rx),
+            reason: CANCELLED_REASON,
+            armed: true,
+        };
+        let command = Command::Request {
+            id,
+            method: SUBSCRIPTIONS_LISTEN,
+            bytes,
+            headers: Vec::new(),
+            cancellable: true,
+            reply: reply_tx,
+            subscription_ack: Some(ack_tx),
+        };
+        if self.commands.send(command).await.is_err() {
+            guard.armed = false;
+            return Err(self.closed_error());
+        }
+        let notifications = tokio::select! {
+            biased;
+            ack = &mut ack_rx => match ack {
+                Ok(agreed) => agreed,
+                Err(_) => {
+                    let answer = guard.wait().await;
+                    guard.armed = false;
+                    return match answer {
+                        Ok(Ok(_)) => Err(RequestError::InvalidResult {
+                            method: SUBSCRIPTIONS_LISTEN,
+                            detail: "MCP subscription ended before the server acknowledged it".into(),
+                        }),
+                        Ok(Err(failure)) => Err(failure.0),
+                        Err(_) => Err(self.closed_error()),
+                    };
+                }
+            },
+            answer = guard.wait() => {
+                guard.armed = false;
+                return match answer {
+                    Ok(Ok(_)) => Err(RequestError::InvalidResult {
+                        method: SUBSCRIPTIONS_LISTEN,
+                        detail: "MCP subscription ended before the server acknowledged it".into(),
+                    }),
+                    Ok(Err(failure)) => Err(failure.0),
+                    Err(_) => Err(self.closed_error()),
+                };
+            }
+        };
+        guard.armed = false;
+        let permit = guard.permit.take();
+        let reply = guard.receiver.take();
+        let (result, result_rx) = watch::channel(None);
+        Ok(McpSubscription {
+            notifications,
+            id,
+            cancels: self.cancels.clone(),
+            closed_connection: self.closed.clone(),
+            state: std::sync::Mutex::new(SubscriptionState {
+                permit,
+                closed_by_client: false,
+            }),
+            reply: Mutex::new(reply),
+            result,
+            result_rx,
+        })
     }
 
     fn close_reason(&self) -> Option<CloseReason> {
@@ -1190,7 +1904,7 @@ async fn until<F: Future>(deadline: Option<Instant>, work: F) -> Option<F::Outpu
     }
 }
 
-type Answer = Result<Reply, RequestError>;
+type Answer = Result<Reply, Box<(RequestError, bool)>>;
 
 /// Cancels its request when dropped while armed: the cancellation carries the
 /// request's permit to the driver, which releases it once the request is out
@@ -1234,12 +1948,16 @@ enum Command {
         id: u64,
         method: &'static str,
         bytes: Vec<u8>,
+        headers: Vec<(String, String)>,
         cancellable: bool,
         reply: oneshot::Sender<Answer>,
+        subscription_ack: Option<oneshot::Sender<SubscriptionFilter>>,
     },
     Notify {
         bytes: Vec<u8>,
     },
+    SetProtocolVersion(ProtocolVersion),
+    Event(ClientEvent),
 }
 
 #[derive(Debug)]
@@ -1267,6 +1985,12 @@ struct Outgoing {
     /// withdraw it before it is written.
     request: Option<u64>,
     bytes: Vec<u8>,
+    headers: Vec<(String, String)>,
+}
+
+enum QueueItem {
+    Message(Outgoing),
+    SetProtocolVersion(ProtocolVersion),
 }
 
 type WriteFuture<S> = Pin<Box<dyn Future<Output = (S, io::Result<()>)> + Send>>;
@@ -1277,8 +2001,11 @@ struct Driver<R, S> {
     /// `None` while `writing` holds it.
     sender: Option<S>,
     writing: Option<WriteFuture<S>>,
-    queue: VecDeque<Outgoing>,
+    queue: VecDeque<QueueItem>,
     pending: HashMap<u64, Pending>,
+    /// Open `subscriptions/listen` requests by id, holding their ack sender
+    /// until acknowledged.
+    subscriptions: HashMap<u64, Option<oneshot::Sender<SubscriptionFilter>>>,
     /// Recently cancelled ids, whose late responses are ignored silently.
     cancelled: VecDeque<u64>,
     commands: mpsc::Receiver<Command>,
@@ -1349,15 +2076,32 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
     }
 
     fn start_write(&mut self) {
-        if self.writing.is_some() || self.queue.is_empty() {
+        if self.writing.is_some() {
             return;
         }
-        let (Some(mut sender), Some(outgoing)) = (self.sender.take(), self.queue.pop_front())
-        else {
+        let Some(mut sender) = self.sender.take() else {
             return;
         };
+        let outgoing = loop {
+            match self.queue.pop_front() {
+                Some(QueueItem::SetProtocolVersion(version)) => {
+                    sender.set_protocol_version(version);
+                }
+                Some(QueueItem::Message(outgoing)) => break outgoing,
+                None => {
+                    self.sender = Some(sender);
+                    return;
+                }
+            }
+        };
         self.writing = Some(Box::pin(async move {
-            let result = sender.send(&outgoing.bytes).await;
+            let result = if outgoing.headers.is_empty() {
+                sender.send(&outgoing.bytes).await
+            } else {
+                sender
+                    .send_with_headers(&outgoing.bytes, &outgoing.headers)
+                    .await
+            };
             (sender, result)
         }));
     }
@@ -1368,12 +2112,17 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
                 id,
                 method,
                 bytes,
+                headers,
                 cancellable,
                 reply,
+                subscription_ack,
             } => {
                 // Abandoned before it reached the driver: never send it.
                 if reply.is_closed() {
                     return;
+                }
+                if let Some(ack) = subscription_ack {
+                    self.subscriptions.insert(id, Some(ack));
                 }
                 self.pending.insert(
                     id,
@@ -1383,27 +2132,34 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
                         reply,
                     },
                 );
-                self.queue.push_back(Outgoing {
+                self.queue.push_back(QueueItem::Message(Outgoing {
                     request: Some(id),
                     bytes,
-                });
+                    headers,
+                }));
             }
-            Command::Notify { bytes } => self.queue.push_back(Outgoing {
+            Command::Notify { bytes } => self.queue.push_back(QueueItem::Message(Outgoing {
                 request: None,
                 bytes,
-            }),
+                headers: Vec::new(),
+            })),
+            Command::SetProtocolVersion(version) => {
+                self.queue.push_back(QueueItem::SetProtocolVersion(version));
+            }
+            Command::Event(event) => {
+                self.event(event);
+            }
         }
     }
 
     fn cancel(&mut self, cancel: Cancel) {
+        self.subscriptions.remove(&cancel.id);
         let Some(entry) = self.pending.remove(&cancel.id) else {
             return;
         };
-        if let Some(index) = self
-            .queue
-            .iter()
-            .position(|outgoing| outgoing.request == Some(cancel.id))
-        {
+        if let Some(index) = self.queue.iter().position(|item| {
+            matches!(item, QueueItem::Message(outgoing) if outgoing.request == Some(cancel.id))
+        }) {
             self.queue.remove(index);
             return;
         }
@@ -1415,10 +2171,11 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
             let mut params = Map::new();
             params.insert("requestId".into(), cancel.id.into());
             params.insert("reason".into(), cancel.reason.into());
-            self.queue.push_back(Outgoing {
+            self.queue.push_back(QueueItem::Message(Outgoing {
                 request: None,
                 bytes: jsonrpc::encode_notification("notifications/cancelled", Some(params)),
-            });
+                headers: Vec::new(),
+            }));
         }
     }
 
@@ -1435,7 +2192,11 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
             Err(malformed) => self.event(ClientEvent::Diagnostic(Diagnostic::MalformedMessage {
                 detail: malformed.to_string(),
             })),
-            Ok(Incoming::Response { id, outcome }) => self.response(id, outcome, bytes.len()),
+            Ok(Incoming::Response {
+                id,
+                outcome,
+                transport_error,
+            }) => self.response(id, outcome, transport_error, bytes.len()),
             Ok(Incoming::ErrorWithoutId(error)) => {
                 self.event(ClientEvent::Diagnostic(Diagnostic::ErrorWithoutId(error)));
             }
@@ -1445,8 +2206,11 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
         None
     }
 
-    fn response(&mut self, id: Value, outcome: Outcome, bytes: usize) {
-        let number = id.as_u64();
+    fn response(&mut self, id: Value, outcome: Outcome, transport_error: bool, bytes: usize) {
+        let number = normalize_own_request_id(&id);
+        if let Some(number) = number {
+            self.subscriptions.remove(&number);
+        }
         let Some(entry) = number.and_then(|number| self.pending.remove(&number)) else {
             if let Some(index) =
                 number.and_then(|number| self.cancelled.iter().position(|id| *id == number))
@@ -1461,11 +2225,17 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
         let method = entry.method;
         let answer = match outcome {
             Outcome::Result(result) => Ok(Reply { result, bytes }),
-            Outcome::Error(error) => Err(RequestError::Server { method, error }),
-            Outcome::Invalid(detail) => Err(RequestError::InvalidResponse {
-                method,
-                detail: detail.into(),
-            }),
+            Outcome::Error(error) => Err(Box::new((
+                RequestError::Server { method, error },
+                transport_error,
+            ))),
+            Outcome::Invalid(detail) => Err(Box::new((
+                RequestError::InvalidResponse {
+                    method,
+                    detail: detail.into(),
+                },
+                transport_error,
+            ))),
         };
         let _ = entry.reply.send(answer);
     }
@@ -1480,10 +2250,11 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
                 format!("Method not found: {}", preview(method, 200)),
             )
         };
-        self.queue.push_back(Outgoing {
+        self.queue.push_back(QueueItem::Message(Outgoing {
             request: None,
             bytes,
-        });
+            headers: Vec::new(),
+        }));
     }
 
     fn notification(&mut self, method: String, params: Option<Value>) {
@@ -1492,9 +2263,32 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
                 self.tools
                     .send_modify(|generation| *generation = generation.wrapping_add(1));
             }
-            // The client answers server requests at once, so there is nothing
-            // in progress for the server to cancel.
-            "notifications/cancelled" => {}
+            "notifications/subscriptions/acknowledged" => {
+                if let Some(id) = stateless::subscription_id_of(params.as_ref())
+                    .and_then(normalize_own_request_id)
+                    && let Some(ack_slot) = self.subscriptions.get_mut(&id)
+                    && let Some(ack) = ack_slot.take()
+                {
+                    let _ = ack.send(stateless::read_subscription_filter(params.as_ref()));
+                }
+            }
+            // On the stateless revision, servers end `subscriptions/listen`
+            // streams with `notifications/cancelled`.
+            "notifications/cancelled" => {
+                if let Some(id) = params
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .and_then(|obj| obj.get("requestId"))
+                    .and_then(normalize_own_request_id)
+                    && self.subscriptions.remove(&id).is_some()
+                    && let Some(entry) = self.pending.remove(&id)
+                {
+                    let _ = entry.reply.send(Ok(Reply {
+                        result: Value::Null,
+                        bytes: 0,
+                    }));
+                }
+            }
             // `notifications/resources/list_changed` lands here, as in Pi,
             // which registers no handler for it: resources are listed on
             // demand, so the next listing already shows the new set and
@@ -1521,16 +2315,22 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
         while let Ok(command) = self.commands.try_recv() {
             match command {
                 Command::Request { reply, .. } => {
-                    let _ = reply.send(Err(RequestError::Closed(reason.clone())));
+                    let _ = reply.send(Err(Box::new((RequestError::Closed(reason.clone()), true))));
                 }
-                Command::Notify { bytes } => self.queue.push_back(Outgoing {
+                Command::Notify { bytes } => self.queue.push_back(QueueItem::Message(Outgoing {
                     request: None,
                     bytes,
-                }),
+                    headers: Vec::new(),
+                })),
+                Command::SetProtocolVersion(_) => {}
+                Command::Event(event) => self.event(event),
             }
         }
+        self.subscriptions.clear();
         for (_, entry) in self.pending.drain() {
-            let _ = entry.reply.send(Err(RequestError::Closed(reason.clone())));
+            let _ = entry
+                .reply
+                .send(Err(Box::new((RequestError::Closed(reason.clone()), true))));
         }
         self.cancels.close();
         while self.cancels.try_recv().is_ok() {}
@@ -1550,10 +2350,13 @@ impl<R: MessageReceiver, S: MessageSender> Driver<R, S> {
             };
             if flush {
                 // Requests in the queue were failed above and are not sent.
-                for outgoing in queue
-                    .drain(..)
-                    .filter(|outgoing| outgoing.request.is_none())
-                {
+                for item in queue.drain(..) {
+                    let QueueItem::Message(outgoing) = item else {
+                        continue;
+                    };
+                    if outgoing.request.is_some() {
+                        continue;
+                    }
                     if sender.send(&outgoing.bytes).await.is_err() {
                         return;
                     }
@@ -1571,6 +2374,25 @@ async fn poll_write<S>(writing: &mut Option<WriteFuture<S>>) -> (S, io::Result<(
         Some(future) => future.await,
         None => std::future::pending().await,
     }
+}
+
+/// Pi v1.12.0's `normalizeOwnRequestId` (`packages/mcp/src/protocol/jsonrpc.ts`):
+/// Bake's outgoing request IDs are `u64` integers, and some MCP servers echo
+/// them back as strings (`"1"` for `1`). Match canonical non-negative integer
+/// strings (`^(0|[1-9][0-9]*)$` within `u64`) to their integer value while
+/// rejecting non-canonical forms (`"01"`, `" 1"`, `"+1"`, non-numeric strings).
+fn normalize_own_request_id(id: &Value) -> Option<u64> {
+    if let Some(number) = id.as_u64() {
+        return Some(number);
+    }
+    let text = id.as_str()?;
+    if text == "0" {
+        return Some(0);
+    }
+    if text.is_empty() || text.starts_with('0') || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok()
 }
 
 #[cfg(test)]
@@ -1596,6 +2418,7 @@ mod tests {
             writing: None,
             queue: VecDeque::new(),
             pending: HashMap::new(),
+            subscriptions: HashMap::new(),
             cancelled: VecDeque::new(),
             commands,
             cancels,
@@ -1618,14 +2441,16 @@ mod tests {
             id,
             method,
             bytes: Vec::new(),
+            headers: Vec::new(),
             cancellable,
             reply,
+            subscription_ack: None,
         });
         assert_eq!(
-            driver
-                .queue
-                .pop_front()
-                .and_then(|outgoing| outgoing.request),
+            driver.queue.pop_front().and_then(|item| match item {
+                QueueItem::Message(outgoing) => outgoing.request,
+                QueueItem::SetProtocolVersion(_) => None,
+            }),
             Some(id)
         );
     }
@@ -1651,7 +2476,10 @@ mod tests {
         // Control: a cancellable request is followed by a notification.
         written(&mut driver, 2, "tools/call", true);
         driver.cancel(cancel(2));
-        let notice: Value = serde_json::from_slice(&driver.queue[0].bytes).unwrap();
+        let QueueItem::Message(ref outgoing) = driver.queue[0] else {
+            panic!("expected cancellation message");
+        };
+        let notice: Value = serde_json::from_slice(&outgoing.bytes).unwrap();
         assert_eq!(notice["method"], "notifications/cancelled");
         assert_eq!(notice["params"]["requestId"], 2);
     }
@@ -1711,6 +2539,7 @@ mod tests {
             writing: None,
             queue: VecDeque::new(),
             pending: HashMap::new(),
+            subscriptions: HashMap::new(),
             cancelled: VecDeque::new(),
             commands: command_receiver,
             cancels: cancel_receiver,
@@ -1759,5 +2588,64 @@ mod tests {
         }
         assert_eq!(driver.cancelled.len() as u64, limit);
         assert_eq!(driver.cancelled.front(), Some(&11));
+    }
+
+    #[test]
+    fn normalize_own_request_id_matches_canonical_integers_only() {
+        use serde_json::json;
+
+        assert_eq!(normalize_own_request_id(&json!(0)), Some(0));
+        assert_eq!(normalize_own_request_id(&json!("0")), Some(0));
+        assert_eq!(normalize_own_request_id(&json!(1)), Some(1));
+        assert_eq!(normalize_own_request_id(&json!("1")), Some(1));
+        assert_eq!(normalize_own_request_id(&json!(42)), Some(42));
+        assert_eq!(normalize_own_request_id(&json!("42")), Some(42));
+        assert_eq!(normalize_own_request_id(&json!(u64::MAX)), Some(u64::MAX));
+        assert_eq!(
+            normalize_own_request_id(&json!(u64::MAX.to_string())),
+            Some(u64::MAX)
+        );
+        // Overflow past u64::MAX.
+        assert_eq!(
+            normalize_own_request_id(&json!("18446744073709551616")),
+            None
+        );
+        // Non-canonical and non-numeric forms are rejected.
+        for rejected in [
+            json!(""),
+            json!("00"),
+            json!("01"),
+            json!(" 1"),
+            json!("1 "),
+            json!("+1"),
+            json!("-1"),
+            json!("1.0"),
+            json!("abc"),
+            json!(-1),
+            json!(2.5),
+            json!(null),
+            json!(true),
+            json!([1]),
+            json!({"id": 1}),
+        ] {
+            assert_eq!(
+                normalize_own_request_id(&rejected),
+                None,
+                "expected {rejected} to be rejected"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn normalize_own_request_id_roundtrips_u64_and_rejects_non_canonical(n in proptest::prelude::any::<u64>()) {
+            let decimal = n.to_string();
+            proptest::prop_assert_eq!(normalize_own_request_id(&Value::from(n)), Some(n));
+            proptest::prop_assert_eq!(normalize_own_request_id(&Value::String(decimal.clone())), Some(n));
+            proptest::prop_assert_eq!(normalize_own_request_id(&Value::String(format!("0{decimal}"))), None);
+            proptest::prop_assert_eq!(normalize_own_request_id(&Value::String(format!(" {decimal}"))), None);
+            proptest::prop_assert_eq!(normalize_own_request_id(&Value::String(format!("{decimal} "))), None);
+            proptest::prop_assert_eq!(normalize_own_request_id(&Value::String(format!("+{decimal}"))), None);
+        }
     }
 }

@@ -6008,8 +6008,8 @@ mod tests {
             .collect();
         found(&mut app, "", Ok(files));
         let (rows, _) = draw(&mut app, 80, 30);
-        let first = row_index(&rows, "@f0.md");
-        assert_eq!(rows[first].trim_end(), "  ▸ @f0.md");
+        let first = row_index(&rows, "f0.md");
+        assert_eq!(rows[first].trim_end(), "  ▸ f0.md");
         assert_eq!(
             rows[first + 8].trim_end(),
             "    +2 more, keep typing to narrow"
@@ -6027,7 +6027,7 @@ mod tests {
             ]),
         );
         let (rows, _) = draw(&mut app, 80, 30);
-        assert!(rows[bar - 2].starts_with("  ▸ @src/"), "{rows:#?}");
+        assert!(rows[bar - 2].starts_with("  ▸ src/"), "{rows:#?}");
         assert!(rows[bar - 2].trim_end().ends_with("Directory"));
         assert!(rows[bar - 1].starts_with("    …"));
         assert!(rows[bar - 1].contains("deep/name.rsFile"));
@@ -6050,14 +6050,14 @@ mod tests {
         let (rows, _) = draw(&mut app, 80, 30);
         // The box's top edge; with nothing on the bar, the menu is over it.
         let bar = row_index(&rows, "❯") - 1;
-        // Eight of twenty commands, the frequent ones first, then a count.
+        // Eight of twenty-one commands, the frequent ones first, then a count.
         let first = row_index(&rows, "/model");
         assert_eq!(first + 9, bar);
         assert!(rows[first].starts_with("  ▸ /model           [search]  Choose the model"));
         assert!(rows[first + 1].starts_with("    /resume          Resume a saved session"));
         assert_eq!(
             rows[first + 8].trim_end(),
-            "    +12 more, keep typing to narrow"
+            "    +13 more, keep typing to narrow"
         );
         // The box's edge names the menu's key.
         assert!(rows.iter().any(|r| r.contains("Tab completes")));
@@ -6137,7 +6137,7 @@ mod tests {
         );
         assert_eq!(
             rows[first + 8].trim_end(),
-            "    +15 more, keep typing to narrow"
+            "    +16 more, keep typing to narrow"
         );
 
         // Typing `/skill:re` narrows to the matching skills with exact layout.

@@ -1,9 +1,8 @@
 // The script environment of Bake's code mode: Pi's codemode prelude (the
 // evaluated text of PRELUDE_SOURCE, its limits substituted) from
-// packages/codemode/src/runtime/prelude-source.ts of Pi v1.5.2, revision
-// b4afdddf44e059c67ccf5097e5317d913521b470, which differs from v1.3.0's,
-// revision 71023aec1546d6d677a65669c5665c0927ce0dd0, only in format()'s
-// handling of numbers (33cd7e507). Bake's changes, each marked "Bake:": a
+// packages/codemode/src/runtime/prelude-source.ts of Pi v1.12.0, revision
+// 145f6b3a1f9239e82e587ad60a17290227ae1b55 (without pendingNamespaces or
+// api(), which Bake does not have). Bake's changes, each marked "Bake:": a
 // Promise (any thenable) given to text(), image(), console.*, store(), a call,
 // or inside the return value is a TypeError naming where it is instead of
 // printing as {}, and error positions on the script's first line do not count
@@ -142,17 +141,27 @@
 		bridge("done", ok, payload, writes);
 	}
 
-	// Bake: the script's first line follows "(async (tools, console) => {", whose
+	// Bake: the script's first line follows "(async () => {", whose
 	// characters its columns would otherwise count.
-	const SCRIPT_PREFIX_COLUMNS = 28;
+	const SCRIPT_PREFIX_COLUMNS = 14;
 	function scriptPosition(line) {
 		return line.replace(/codemode\.js:1:(\d+)/, (_, column) => "codemode.js:1:" + Math.max(1, Number(column) - SCRIPT_PREFIX_COLUMNS));
 	}
 
 	// QuickJS stacks list frames only. Prefix "Name: message" like V8 so the
 	// text reads the same as a Node error, and drop this prelude's frames.
+	// A script that declares a global's name (const tools = ...) hides the global from its first line, and
+	// QuickJS only says "tools is not initialized".
+	function messageOf(error) {
+		const message = String(error.message);
+		const name = error.name === "ReferenceError" ? /^(\S+) is not initialized$/.exec(message)?.[1] : undefined;
+		return name !== undefined && name in globalThis
+			? message + ": the script declares its own " + name + ", which hides the global " + name + "; name the variable differently"
+			: message;
+	}
+
 	function errorText(error) {
-		const head = error.message ? error.name + ": " + error.message : String(error.name);
+		const head = error.message ? error.name + ": " + messageOf(error) : String(error.name);
 		const frames =
 			typeof error.stack === "string"
 				? error.stack.split("\n").filter((line) => line.trim() && !line.includes("codemode-prelude.js")).map(scriptPosition)
@@ -213,7 +222,7 @@
 	function describeError(error) {
 		try {
 			if (error instanceof ErrorCtor) {
-				return stringify({ name: String(error.name), message: String(error.message), stack: errorText(error) });
+				return stringify({ name: String(error.name), message: messageOf(error), stack: errorText(error) });
 			}
 			return stringify({ message: String(format(error)) });
 		} catch {
@@ -253,17 +262,23 @@
 	Object.freeze(tools);
 	Object.freeze(allTools);
 
-	// Reading a member that does not exist throws an error that names the close matches, instead of
-	// a later "not a function". `in` checks still work.
+	// A member spelled like exactly one member but for case and punctuation is that member: models trained on other
+	// harnesses write tools.Bash for tools.bash. Only then the fallback (a namespace below) is asked. Reading any other
+	// member that does not exist throws an error that names the close matches, instead of a later "not a function".
+	// `in` checks still work.
 	const comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
-	function guard(target, label, names, hint) {
+	function guard(target, label, names, hint, fallback, apply) {
 		return new Proxy(target, {
+			apply,
 			get(object, property, receiver) {
 				if (typeof property !== "string" || property in object || property in Object.prototype || property === "then" || property === "toJSON") {
 					return Reflect.get(object, property, receiver);
 				}
 				const wanted = comparable(property);
 				const exact = names.filter((name) => comparable(name) === wanted);
+				if (exact.length === 1) return Reflect.get(object, exact[0], receiver);
+				const found = fallback?.(property);
+				if (found !== undefined) return found;
 				const close = exact.length > 0 ? exact : names.filter((name) => wanted && (comparable(name).includes(wanted) || wanted.includes(comparable(name))));
 				let message = label + "." + property + " does not exist.";
 				if (close.length > 0) message += " Did you mean " + close.slice(0, 5).map((name) => label + "." + name).join(", ") + "?";
@@ -274,14 +289,52 @@
 			},
 		});
 	}
-	const toolsProxy = guard(
-		tools,
-		"tools",
-		allTools.map((tool) => tool.name),
-		"ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.",
-	);
+	const toolNames = allTools.map((tool) => tool.name);
+	const TOOLS_HINT = "ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.";
 
+	// Models often write a namespace as a member: tools.a__b.c (or tools.a.b.c) calls tools.a__b__c. A namespace is a
+	// frozen function holding the tools below it, never listed in tools; calling it, as models also do, says what to call.
+	// Names compare by their `__`-separated segments, each but for case and punctuation: `tools.MCP.Docs.search` is
+	// `mcp__docs__search`.
+	const segmentsOf = (name) => name.split("__").map(comparable);
+	const startsWith = (segments, start) => start.every((segment, index) => segments[index] === segment);
+	const toolSegments = toolNames.map(segmentsOf);
 	const namespaces = new Map();
+	function namespaceOf(prefix) {
+		if (namespaces.has(prefix)) return namespaces.get(prefix);
+		const members = () => {};
+		const keys = [];
+		const segments = segmentsOf(prefix);
+		toolNames.forEach((name, index) => {
+			if (toolSegments[index].length <= segments.length || !startsWith(toolSegments[index], segments)) return;
+			const key = name.split("__").slice(segments.length).join("__");
+			if (keys.includes(key)) return;
+			keys.push(key);
+			Object.defineProperty(members, key, { value: tools[name], enumerable: true });
+		});
+		const label = "tools." + prefix;
+		const called = () => {
+			throw new TypeErrorCtor(
+				label + " is a namespace, not a tool: call one of its tools, " + label + "." + keys[0] + "(args). " + TOOLS_HINT,
+			);
+		};
+		const value =
+			keys.length === 0
+				? undefined
+				: guard(
+						Object.freeze(members),
+						label,
+						keys,
+						TOOLS_HINT,
+						(property) => namespaceOf(prefix + "__" + property),
+						called,
+					);
+		namespaces.set(prefix, value);
+		return value;
+	}
+	const toolsProxy = guard(tools, "tools", toolNames, TOOLS_HINT, namespaceOf);
+
+	const globalNamespaces = new Map();
 	for (const { name, spread } of parse(globalsJson)) {
 		const fn = caller("global", name, spread);
 		const dot = name.indexOf(".");
@@ -290,10 +343,10 @@
 			continue;
 		}
 		const namespace = name.slice(0, dot);
-		if (!namespaces.has(namespace)) namespaces.set(namespace, Object.create(null));
-		namespaces.get(namespace)[name.slice(dot + 1)] = fn;
+		if (!globalNamespaces.has(namespace)) globalNamespaces.set(namespace, Object.create(null));
+		globalNamespaces.get(namespace)[name.slice(dot + 1)] = fn;
 	}
-	for (const [namespace, members] of namespaces) {
+	for (const [namespace, members] of globalNamespaces) {
 		Object.freeze(members);
 		const value = guard(members, namespace, Object.keys(members));
 		Object.defineProperty(globalThis, namespace, { value, enumerable: true });
@@ -515,7 +568,7 @@
 		run(fn) {
 			let promise;
 			try {
-				promise = fn(toolsProxy, console);
+				promise = fn();
 			} catch (error) {
 				done(false, describeError(error));
 				return;

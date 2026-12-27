@@ -65,7 +65,10 @@ pub(super) fn crew(host: &SpawnHost) -> Vec<CrewMember> {
 impl Driver {
     pub(super) fn publish_mcp(&mut self) {
         if let Some(mcp) = &mut self.mcp {
-            let rows = mcp.take_rows();
+            let codemode_active = self
+                .session
+                .tool_active(bake_coding_agent::tools::codemode::CODEMODE_TOOL_NAME);
+            let rows = mcp.take_rows(codemode_active);
             if !rows.is_empty() {
                 self.send(RuntimeUpdate::Commit(rows));
             }

@@ -1,16 +1,16 @@
 //! Session tree navigation, branch summaries, and forking.
 //!
-//! Ported from Pi v1.3.0 (`71023aec1546d6d677a65669c5665c0927ce0dd0`)
+//! Ported from Pi v1.12.0 (`145f6b3a1f9239e82e587ad60a17290227ae1b55`)
 //! `packages/coding-agent/src/core/agent-session.ts` (`navigateTree` with
-//! its branch summary and label, `abortBranchSummary`,
-//! `getUserMessagesForForking`, `_refreshFinalizedContext`), and from Pi
-//! v1.2.0 (`06a466935536f8c9bcacb2d5efc0fc021be1bdff`)
-//! `core/agent-session-runtime.ts` (`fork` with its default `before`
-//! position), and Pi v1.3.0 (`71023aec1546d6d677a65669c5665c0927ce0dd0`)
-//! `core/agent-session-runtime.ts` (`fork` with its `at` position, which
-//! `/clone` uses). The extension events (`session_before_tree`,
-//! `session_tree`, `session_before_fork`) are not ported, so a summary is
-//! never an extension's. Pi is MIT licensed; see the crate's `NOTICE`.
+//! `resolveTreeNavigationTarget` from Pi v1.8.0 #12576, branch summary and
+//! label, `abortBranchSummary`, `getUserMessagesForForking`,
+//! `_refreshFinalizedContext`), and from Pi v1.2.0
+//! (`06a466935536f8c9bcacb2d5efc0fc021be1bdff`) / v1.3.0
+//! (`71023aec1546d6d677a65669c5665c0927ce0dd0`)
+//! `core/agent-session-runtime.ts` (`fork` with `before` and `at` positions).
+//! The extension events (`session_before_tree`, `session_tree`,
+//! `session_before_fork`) are not ported, so a summary is never an
+//! extension's. Pi is MIT licensed; see the crate's `NOTICE`.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -133,6 +133,19 @@ fn parent_of(entry: &SessionEntry) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Pi's `resolveTreeNavigationTarget` (v1.8.0 #12576): a user or custom
+/// message moves the leaf to its parent and returns its text for the editor;
+/// any other entry becomes the leaf.
+fn resolve_tree_navigation_target(entry: &SessionEntry) -> (Option<String>, Option<String>) {
+    if entry.entry_type() == "custom_message" {
+        return (parent_of(entry), Some(content_text(entry.get("content"))));
+    }
+    if let Some(text) = user_message_text(entry) {
+        return (parent_of(entry), Some(text));
+    }
+    (Some(entry.id().to_owned()), None)
+}
+
 /// A branch summary ready to write: Pi's `summaryText`, `summaryDetails`,
 /// and `summaryUsage`.
 struct BranchSummary {
@@ -175,12 +188,22 @@ async fn summarize_branch(
     let target = target_id.to_owned();
     let read = move |session: &mut SessionManager| {
         let old_leaf = session.leaf_id().map(str::to_owned);
-        if old_leaf.as_deref() == Some(target.as_str()) {
+        let Some(target_entry) = session.entry(&target) else {
+            return Some((false, Vec::new()));
+        };
+        let (new_leaf, editor_text) = resolve_tree_navigation_target(target_entry);
+        if new_leaf == old_leaf && editor_text.is_none() {
             return None;
         }
-        let exists = session.entry(&target).is_some();
-        let collected = collect_entries_for_branch_summary(session, old_leaf.as_deref(), &target);
-        Some((exists, collected.entries))
+        // Use the resolved leaf (`new_leaf`) as the branch-summary target so a
+        // selected user/custom message (which leaves context and returns to the
+        // editor) is included in the summarized branch (Pi v1.8.0 #12576).
+        let collected = collect_entries_for_branch_summary(
+            session,
+            old_leaf.as_deref(),
+            new_leaf.as_deref().unwrap_or(""),
+        );
+        Some((true, collected.entries))
     };
     let Some((exists, entries)) = core.with_session(read).await? else {
         return Ok(Prepared::AtTarget);
@@ -381,22 +404,13 @@ impl AgentSession {
                     if cancelled && summary.is_none() {
                         return Ok(Err(NAVIGATION_CANCELLED.to_owned()));
                     }
-                    if session.leaf_id() == Some(target_id.as_str()) {
-                        return Ok(Ok(TreeNavigation::default()));
-                    }
                     let Some(target) = session.entry(&target_id).cloned() else {
                         return Ok(Err(format!("Entry {target_id} not found")));
                     };
-                    let (new_leaf, editor_text) = match target.entry_type() {
-                        "custom_message" => (
-                            parent_of(&target),
-                            Some(content_text(target.get("content"))),
-                        ),
-                        _ => match user_message_text(&target) {
-                            Some(text) => (parent_of(&target), Some(text)),
-                            None => (Some(target_id.clone()), None),
-                        },
-                    };
+                    let (new_leaf, editor_text) = resolve_tree_navigation_target(&target);
+                    if session.leaf_id() == new_leaf.as_deref() && editor_text.is_none() {
+                        return Ok(Ok(TreeNavigation::default()));
+                    }
                     // A missing parent is refused before anything is
                     // written, so the write boundary sees only write errors.
                     if let Some(leaf) = &new_leaf

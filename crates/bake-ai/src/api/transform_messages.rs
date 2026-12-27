@@ -1,8 +1,9 @@
 //! Cross-provider message normalization before a request.
 //!
-//! Ported from Pi `packages/ai/src/api/transform-messages.ts` (v1.1.0):
+//! Ported from Pi `packages/ai/src/api/transform-messages.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`):
 //! images become placeholders for text-only models, thinking from another
-//! model becomes text, tool-call ids are normalized, failed assistant turns
+//! model is dropped, tool-call ids are normalized, failed assistant turns
 //! are dropped, and orphaned tool calls get synthetic error results.
 
 use std::collections::{HashMap, HashSet};
@@ -102,14 +103,16 @@ pub fn transform_messages(
                 for block in &assistant.content {
                     match block {
                         AssistantContentBlock::Thinking(thinking) => {
-                            if thinking.is_redacted() {
-                                if same_model {
-                                    content.push(block.clone());
-                                }
+                            // Thinking from another model is dropped. Signatures and
+                            // encrypted reasoning are only valid for the model that
+                            // produced them, and sending readable thinking as plain
+                            // text makes the new model treat it as part of the visible
+                            // reply (Pi v1.3.0, #10995).
+                            if !same_model {
                                 continue;
                             }
-                            if same_model
-                                && thinking
+                            if thinking.is_redacted()
+                                || thinking
                                     .thinking_signature
                                     .as_deref()
                                     .is_some_and(|s| !s.is_empty())
@@ -120,13 +123,7 @@ pub fn transform_messages(
                             if thinking.thinking.trim().is_empty() {
                                 continue;
                             }
-                            if same_model {
-                                content.push(block.clone());
-                            } else {
-                                content.push(AssistantContentBlock::Text(TextContent::new(
-                                    thinking.thinking.clone(),
-                                )));
-                            }
+                            content.push(block.clone());
                         }
                         AssistantContentBlock::Text(text) => {
                             if same_model {
@@ -318,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_failed_turns_and_converts_foreign_thinking() {
+    fn drops_failed_turns_and_drops_foreign_thinking() {
         let mut model = faux_model("other");
         model.input = vec![crate::types::InputModality::Text];
         let mut failed = faux_assistant_message("partial");
@@ -380,12 +377,52 @@ mod tests {
         assert_eq!(
             result[1]["content"],
             json!([
-                { "type": "text", "text": "hmm" },
                 { "type": "text", "text": "hi" },
                 { "type": "toolCall", "id": "call_item", "name": "read", "arguments": {} }
             ])
         );
         assert_eq!(result[2]["toolCallId"], json!("call_item"));
         assert_eq!(result.as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn keeps_same_model_thinking_and_drops_empty_unsigned_thinking() {
+        let model = faux_model("faux-1");
+        let mut assistant = faux_assistant_message("");
+        assistant.model = model.id.clone();
+        assistant.provider = model.provider.clone();
+        assistant.api = model.api.clone();
+        assistant.content = vec![
+            AssistantContentBlock::Thinking(ThinkingContent {
+                thinking: "   ".into(),
+                thinking_signature: None,
+                redacted: None,
+            }),
+            AssistantContentBlock::Thinking(ThinkingContent {
+                thinking: "".into(),
+                thinking_signature: Some("encrypted".into()),
+                redacted: None,
+            }),
+            AssistantContentBlock::Thinking(ThinkingContent {
+                thinking: "plan".into(),
+                thinking_signature: None,
+                redacted: None,
+            }),
+            AssistantContentBlock::Text(TextContent::new("done")),
+        ];
+        let result = serde_json::to_value(transform_messages(
+            &[Message::Assistant(assistant)],
+            &model,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            result[0]["content"],
+            json!([
+                { "type": "thinking", "thinking": "", "thinkingSignature": "encrypted" },
+                { "type": "thinking", "thinking": "plan" },
+                { "type": "text", "text": "done" }
+            ])
+        );
     }
 }

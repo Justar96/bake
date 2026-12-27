@@ -1,15 +1,15 @@
 //! The session's side of the `codemode` tool ([`crate::tools::codemode`]):
 //! its store on the session's branch, the namespaces of MCP tools, the
 //! tools' prompt guidelines, and the loadout the active tool applies to
-//! each request.
+//! each request (updated for Pi v1.12.0
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55` `codemode`-only MCP tools and
+//! demoted non-declarable MCP tools).
 //!
 //! The tools a request hides are derived from the `codemode.mode` setting
-//! and not written to the session file, as in Pi. The log still
-//! reconstructs them: `only` is in effect exactly when the recorded
-//! `codemode` declaration contains `Nested tools:`, and then every other
-//! declared tool is hidden, since every session tool but `codemode` is
-//! callable from scripts. Otherwise none is hidden; with `only` and no
-//! other tool, the declaration lists none and nothing is hidden either.
+//! and any `codemode`-only MCP tools and are not written to the session
+//! file, as in Pi. Without an active `codemode` tool, `codemode`-only MCP
+//! tools are excluded from the request's active tools so they can never be
+//! declared directly to strict LLM APIs.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -45,6 +45,14 @@ pub(super) struct SessionCodemodeHost {
     /// The session is a subagent child: its file starts with a
     /// [`crate::subagents::CHILD_ENTRY`].
     pub(super) subagent: bool,
+}
+
+impl SessionCodemodeHost {
+    /// Whether `name` is an MCP tool reachable only from `codemode` scripts
+    /// (explicit `exposure: "codemode"` or a non-declarable `direct` tool).
+    pub(super) fn is_codemode_only(&self, name: &str) -> bool {
+        self.mcp.get().is_some_and(|mcp| mcp.is_codemode_only(name))
+    }
 }
 
 impl CodemodeHost for SessionCodemodeHost {
@@ -121,8 +129,9 @@ pub(super) struct PreparedCodemodeLoadout {
 
 /// The tools of one request with the active `codemode` tool's loadout
 /// computed without mutating `host`: Pi's `_applyToolLoadout`, pure.
-/// Without an active `codemode` tool the tools are returned unchanged and
-/// nothing is hidden, so requests are what they would be without code mode.
+/// Without an active `codemode` tool, `codemode`-only MCP tools are omitted
+/// so they are never declared directly to LLM APIs, while every other tool
+/// is returned unchanged and nothing is hidden.
 pub(super) fn preview_codemode_loadout(
     tools: Vec<Arc<AgentTool>>,
     settings: &Settings,
@@ -130,6 +139,10 @@ pub(super) fn preview_codemode_loadout(
     host: &SessionCodemodeHost,
 ) -> PreparedCodemodeLoadout {
     if !tools.iter().any(|tool| tool.name == CODEMODE_TOOL_NAME) {
+        let tools = tools
+            .into_iter()
+            .filter(|tool| !host.is_codemode_only(&tool.name))
+            .collect();
         return PreparedCodemodeLoadout {
             tools,
             own_descriptions: HashMap::new(),
@@ -138,11 +151,13 @@ pub(super) fn preview_codemode_loadout(
     }
     let namespace = |name: &str| host.tool_namespace(name);
     let guidelines = |name: &str| host.tool_guidelines(name);
+    let codemode_only = |name: &str| host.is_codemode_only(name);
     let changes = prepare_codemode_loadout(
         &ToolLoadout {
             declared: &tools,
             namespace: &namespace,
             guidelines: &guidelines,
+            codemode_only: &codemode_only,
         },
         mode,
         settings.codemode_inline_budget,

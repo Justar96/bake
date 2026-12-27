@@ -1,6 +1,7 @@
 //! The OpenAI Chat Completions protocol (`openai-completions`).
 //!
-//! Ported from Pi `packages/ai/src/api/openai-completions.ts` (v1.1.0):
+//! Ported from Pi `packages/ai/src/api/openai-completions.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`):
 //! compatibility detection, request building, message and tool conversion,
 //! streamed chunk assembly, usage, stop reasons, and errors. The request goes
 //! to `{baseUrl}/chat/completions` as the `openai` SDK sends it. Not ported:
@@ -32,17 +33,16 @@ use crate::options::{
 use crate::stream::ApiProvider;
 use crate::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageEvent, CacheRetention, MaxTokensField,
-    Message, Model, ModelThinkingLevel, SessionAffinityFormat, StopReason, TextContent,
-    ThinkingBudgets, ThinkingContent, ThinkingFormat, ThinkingLevel, ThinkingTokenBudgetField,
-    Tool, ToolCall, TranscriptContext, Usage, UserContent, UserContentBlock,
+    Message, Model, ModelThinkingLevel, PromptCacheKeyMode, SessionAffinityFormat, StopReason,
+    TextContent, ThinkingBudgets, ThinkingContent, ThinkingFormat, ThinkingLevel,
+    ThinkingTokenBudgetField, Tool, ToolCall, TranscriptContext, Usage, UserContent,
+    UserContentBlock,
 };
 use crate::utils::abort::is_aborted;
 use crate::utils::error_body::{ProviderError, format_provider_error, normalize_provider_error};
 use crate::utils::event_stream::{AssistantMessageEventSender, AssistantMessageEventStream};
 use crate::utils::hash::short_hash;
-use crate::utils::json_parse::{
-    StreamingJsonObject, parse_json_strict, parse_streaming_json_object,
-};
+use crate::utils::json_parse::{StreamingJsonObject, parse_json_strict, parse_tool_call_arguments};
 use crate::utils::text::{get_system_message_text, render_system_message_update};
 use crate::utils::tool_argument_guard::{ArgumentScan, DEFAULT_MAX_TOOL_ARGUMENT_WHITESPACE};
 use crate::utils::transcript::{
@@ -74,6 +74,8 @@ pub struct ResolvedCompletionsCompat {
     pub max_tokens_field: MaxTokensField,
     pub requires_tool_result_name: bool,
     pub requires_assistant_after_tool_result: bool,
+    pub requires_non_null_assistant_content: bool,
+    pub requires_tools_with_tool_history: bool,
     pub requires_thinking_as_text: bool,
     pub requires_reasoning_content_on_assistant_messages: bool,
     pub thinking_format: ThinkingFormat,
@@ -90,6 +92,7 @@ pub struct ResolvedCompletionsCompat {
     pub cache_control_format: Option<String>,
     pub send_session_affinity_headers: bool,
     pub session_affinity_format: SessionAffinityFormat,
+    pub prompt_cache_key_mode: Option<PromptCacheKeyMode>,
     pub supports_long_cache_retention: bool,
     pub vllm_priority: Option<i64>,
 }
@@ -139,14 +142,15 @@ pub fn detect_compat(model: &Model) -> ResolvedCompletionsCompat {
         || is_nvidia
         || is_ant_ling
         || is_zai;
-    let open_router_developer_role =
-        is_open_router && (model.id.starts_with("anthropic/") || model.id.starts_with("openai/"));
+    // The developer role is OpenAI's. Other hosts' chat templates often reject
+    // it (Pi v1.6.0, #10741), and every host accepts system, so only OpenAI's
+    // own API gets developer by default.
+    let is_openai = provider == "openai" || base_url.contains("api.openai.com");
     let cache_control_format = (provider == "openrouter" && model.id.starts_with("anthropic/"))
         .then(|| "anthropic".to_owned());
     ResolvedCompletionsCompat {
         supports_store: !is_non_standard,
-        supports_developer_role: open_router_developer_role
-            || (!is_non_standard && !is_open_router),
+        supports_developer_role: is_openai,
         supports_reasoning_effort: !is_grok
             && !is_zai
             && !is_moonshot
@@ -163,6 +167,8 @@ pub fn detect_compat(model: &Model) -> ResolvedCompletionsCompat {
         },
         requires_tool_result_name: false,
         requires_assistant_after_tool_result: false,
+        requires_non_null_assistant_content: false,
+        requires_tools_with_tool_history: false,
         requires_thinking_as_text: false,
         requires_reasoning_content_on_assistant_messages: is_deepseek,
         thinking_format: if is_deepseek {
@@ -195,6 +201,7 @@ pub fn detect_compat(model: &Model) -> ResolvedCompletionsCompat {
         } else {
             SessionAffinityFormat::Openai
         },
+        prompt_cache_key_mode: None,
         supports_long_cache_retention: !(is_together
             || is_cloudflare_workers_ai
             || is_cloudflare_ai_gateway
@@ -231,6 +238,12 @@ pub fn get_compat(model: &Model) -> ResolvedCompletionsCompat {
         requires_assistant_after_tool_result: compat
             .requires_assistant_after_tool_result
             .unwrap_or(detected.requires_assistant_after_tool_result),
+        requires_non_null_assistant_content: compat
+            .requires_non_null_assistant_content
+            .unwrap_or(detected.requires_non_null_assistant_content),
+        requires_tools_with_tool_history: compat
+            .requires_tools_with_tool_history
+            .unwrap_or(detected.requires_tools_with_tool_history),
         requires_thinking_as_text: compat
             .requires_thinking_as_text
             .unwrap_or(detected.requires_thinking_as_text),
@@ -268,6 +281,7 @@ pub fn get_compat(model: &Model) -> ResolvedCompletionsCompat {
         session_affinity_format: compat
             .session_affinity_format
             .unwrap_or(detected.session_affinity_format),
+        prompt_cache_key_mode: compat.prompt_cache_key_mode,
         supports_long_cache_retention: compat
             .supports_long_cache_retention
             .unwrap_or(detected.supports_long_cache_retention),
@@ -296,17 +310,21 @@ fn has_tool_history(messages: &[Message]) -> bool {
 
 const REASONING_FIELDS: [&str; 3] = ["reasoning", "reasoning_content", "reasoning_text"];
 
-fn is_reasoning_detail(detail: &Value) -> bool {
-    let Some(object) = detail.as_object() else {
-        return false;
-    };
+fn has_valid_common_reasoning_detail_fields(object: &Map<String, Value>) -> bool {
     let id_ok = matches!(
         object.get("id"),
         None | Some(Value::Null) | Some(Value::String(_))
     );
     let format_ok = matches!(object.get("format"), None | Some(Value::String(_)));
     let index_ok = matches!(object.get("index"), None | Some(Value::Number(_)));
-    if !(id_ok && format_ok && index_ok) {
+    id_ok && format_ok && index_ok
+}
+
+fn is_reasoning_detail(detail: &Value) -> bool {
+    let Some(object) = detail.as_object() else {
+        return false;
+    };
+    if !has_valid_common_reasoning_detail_fields(object) {
         return false;
     }
     match object.get("type").and_then(Value::as_str) {
@@ -321,6 +339,25 @@ fn is_reasoning_detail(detail: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Validates a streamed `reasoning_details` delta, normalizing signature-only
+/// `reasoning.text` deltas to `text: ""` (Pi v1.8.0, #9534).
+fn parse_reasoning_detail(detail: &Value) -> Option<Value> {
+    if is_reasoning_detail(detail) {
+        return Some(detail.clone());
+    }
+    let object = detail.as_object()?;
+    if has_valid_common_reasoning_detail_fields(object)
+        && object.get("type").and_then(Value::as_str) == Some("reasoning.text")
+        && matches!(object.get("text"), None | Some(Value::Null))
+        && non_empty_str(object.get("signature")).is_some()
+    {
+        let mut normalized = object.clone();
+        normalized.insert("text".into(), Value::String(String::new()));
+        return Some(Value::Object(normalized));
+    }
+    None
 }
 
 fn parse_reasoning_details(signature: Option<&str>) -> Option<Vec<Value>> {
@@ -359,11 +396,21 @@ fn fill_missing_common_fields(target: &mut Map<String, Value>, source: &Map<Stri
 fn append_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
     let kind = detail.get("type").and_then(Value::as_str);
     if let (Some(Value::Object(last)), Some(source)) = (details.last_mut(), detail.as_object()) {
+        // Consecutive text/summary deltas for the same entry merge, while
+        // entries with a different `index` stay discrete (Pi v1.8.0, #12615).
+        let same_index = match (last.get("index"), source.get("index")) {
+            (Some(last_index), Some(source_index)) => last_index == source_index,
+            _ => true,
+        };
         let last_kind = last.get("type").and_then(Value::as_str).map(str::to_owned);
-        let merge_field = match (kind, last_kind.as_deref()) {
-            (Some("reasoning.text"), Some("reasoning.text")) => Some("text"),
-            (Some("reasoning.summary"), Some("reasoning.summary")) => Some("summary"),
-            _ => None,
+        let merge_field = if same_index {
+            match (kind, last_kind.as_deref()) {
+                (Some("reasoning.text"), Some("reasoning.text")) => Some("text"),
+                (Some("reasoning.summary"), Some("reasoning.summary")) => Some("summary"),
+                _ => None,
+            }
+        } else {
+            None
         };
         if let Some(field) = merge_field {
             let addition = source.get(field).and_then(Value::as_str).unwrap_or("");
@@ -647,7 +694,8 @@ fn convert_assistant(
     message.insert("role".into(), json!("assistant"));
     message.insert(
         "content".into(),
-        if compat.requires_assistant_after_tool_result {
+        if compat.requires_assistant_after_tool_result || compat.requires_non_null_assistant_content
+        {
             json!("")
         } else {
             Value::Null
@@ -855,7 +903,14 @@ pub fn build_params(
     params.insert("messages".into(), Value::Null);
     params.insert("stream".into(), json!(true));
     let long = retention == CacheRetention::Long && compat.supports_long_cache_retention;
-    if ((model.base_url.contains("api.openai.com") && retention != CacheRetention::None) || long)
+    let prompt_cache_key_mode = compat
+        .prompt_cache_key_mode
+        .unwrap_or(PromptCacheKeyMode::Auto);
+    let supports_prompt_cache_key = prompt_cache_key_mode == PromptCacheKeyMode::Enabled
+        || (prompt_cache_key_mode == PromptCacheKeyMode::Auto
+            && (model.base_url.contains("api.openai.com") || long));
+    if retention != CacheRetention::None
+        && supports_prompt_cache_key
         && let Some(key) = clamp_prompt_cache_key(options.base.session_id.as_deref())
     {
         params.insert("prompt_cache_key".into(), json!(key));
@@ -882,7 +937,7 @@ pub fn build_params(
     let mut tools: Option<Vec<Value>> = None;
     if !request_tools.is_empty() {
         tools = Some(convert_tools(&request_tools, compat)?);
-    } else if has_tool_history(context.messages()) {
+    } else if compat.requires_tools_with_tool_history && has_tool_history(context.messages()) {
         tools = Some(Vec::new());
     }
     if let Some(control) = &control {
@@ -1144,6 +1199,51 @@ fn map_stop_reason(reason: &str) -> (StopReason, Option<String>) {
     }
 }
 
+fn is_open_router_model(model: &Model) -> bool {
+    model.provider == "openrouter" || model.base_url.contains("openrouter.ai")
+}
+
+/// Records an OpenRouter `native_finish_reason` that differs from `finish_reason`
+/// on `message`, matching Pi `applyOpenRouterNativeFinishReason`.
+fn apply_open_router_native_finish_reason(
+    message: &mut AssistantMessage,
+    finish_reason: &str,
+    native_reason: &str,
+) {
+    if native_reason == finish_reason {
+        return;
+    }
+    message.raw_stop_reason = Some(format!("{finish_reason}.{native_reason}"));
+    if message.stop_reason == StopReason::Error
+        && let Some(error) = &mut message.error_message
+    {
+        error.push_str(&format!(" (native_finish_reason: {native_reason})"));
+    }
+}
+
+/// Turns an OpenRouter `stop` with `native_finish_reason: "MALFORMED_RESPONSE"`
+/// and no visible output into a retryable error, matching Pi
+/// `flagOpenRouterEmptyStop`.
+fn flag_open_router_empty_stop(message: &mut AssistantMessage, native_reason: &str) {
+    if message.stop_reason != StopReason::Stop
+        || !native_reason.eq_ignore_ascii_case("malformed_response")
+    {
+        return;
+    }
+    let has_visible_output = message.content.iter().any(|block| match block {
+        AssistantContentBlock::ToolCall(_) => true,
+        AssistantContentBlock::Text(text) => !text.text.trim().is_empty(),
+        AssistantContentBlock::Thinking(_) => false,
+    });
+    if has_visible_output {
+        return;
+    }
+    message.stop_reason = StopReason::Error;
+    message.error_message = Some(format!(
+        "OpenRouter returned an empty response (native_finish_reason: {native_reason})"
+    ));
+}
+
 #[derive(Debug, Default)]
 struct ToolScratch {
     partial_args: StreamingJsonObject,
@@ -1159,6 +1259,7 @@ pub struct CompletionsStreamProcessor {
     text_block: Option<usize>,
     thinking_block: Option<usize>,
     has_finish_reason: bool,
+    native_finish_reason: Option<String>,
     tools_by_index: HashMap<i64, usize>,
     tools_by_id: HashMap<String, usize>,
     scratch: HashMap<usize, ToolScratch>,
@@ -1175,6 +1276,7 @@ impl CompletionsStreamProcessor {
             text_block: None,
             thinking_block: None,
             has_finish_reason: false,
+            native_finish_reason: None,
             tools_by_index: HashMap::new(),
             tools_by_id: HashMap::new(),
             scratch: HashMap::new(),
@@ -1339,12 +1441,20 @@ impl CompletionsStreamProcessor {
         {
             self.output.usage = parse_chunk_usage(usage, &self.model);
         }
+        if is_open_router_model(&self.model)
+            && let Some(native) = non_empty_str(choice.get("native_finish_reason"))
+        {
+            self.native_finish_reason = Some(native.to_owned());
+        }
         if let Some(reason) = non_empty_str(choice.get("finish_reason")) {
             self.output.raw_stop_reason = Some(reason.to_owned());
             let (stop_reason, error) = map_stop_reason(reason);
             self.output.stop_reason = stop_reason;
             if let Some(error) = error {
                 self.output.error_message = Some(error);
+            }
+            if let Some(native) = &self.native_finish_reason {
+                apply_open_router_native_finish_reason(&mut self.output, reason, native);
             }
             self.has_finish_reason = true;
         }
@@ -1419,11 +1529,11 @@ impl CompletionsStreamProcessor {
             }
         }
         if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
-            for detail in details.iter().filter(|detail| is_reasoning_detail(detail)) {
+            for detail in details.iter().filter_map(parse_reasoning_detail) {
                 self.ensure_thinking(sender, "");
                 append_reasoning_detail(
                     self.reasoning_details.get_or_insert_with(Vec::new),
-                    detail,
+                    &detail,
                 );
             }
         }
@@ -1469,10 +1579,12 @@ impl CompletionsStreamProcessor {
                         .scratch
                         .remove(&index)
                         .map(|scratch| scratch.partial_args.into_text());
-                    let arguments = parse_streaming_json_object(partial_args.as_deref());
+                    let (arguments, arguments_error) =
+                        parse_tool_call_arguments(partial_args.as_deref());
                     let tool_call = match self.output.content.get_mut(index) {
                         Some(AssistantContentBlock::ToolCall(call)) => {
                             call.arguments = arguments;
+                            call.arguments_error = arguments_error;
                             call.clone()
                         }
                         _ => continue,
@@ -1499,6 +1611,9 @@ impl CompletionsStreamProcessor {
             } else {
                 StopReason::Stop
             };
+        }
+        if let Some(native) = &self.native_finish_reason {
+            flag_open_router_empty_stop(&mut self.output, native);
         }
         if self.output.stop_reason == StopReason::Error {
             return Err(ProviderError::other(

@@ -419,7 +419,7 @@ fn api_keys_resolve_as_pi_resolves_them() {
     assert_eq!(key("PATH"), Ok(Some("PATH".into())));
     assert_eq!(
         key("$BAKE_TEST_SURELY_UNSET_KEY"),
-        Err("API key auth failed for provider p".into())
+        Err("Failed to resolve API key for provider \"p\" from environment variable: BAKE_TEST_SURELY_UNSET_KEY".into())
     );
     #[cfg(unix)]
     {
@@ -430,7 +430,7 @@ fn api_keys_resolve_as_pi_resolves_them() {
         assert_eq!(key("!echo 'a b' | tr ' ' '-'"), Ok(Some("a-b".into())));
         assert_eq!(
             key("!exit 1"),
-            Err("API key auth failed for provider p".into())
+            Err("Failed to resolve API key for provider \"p\" from shell command: exit 1".into())
         );
     }
 }
@@ -476,7 +476,10 @@ fn stored_and_runtime_keys_come_first() {
     registry.set_runtime_api_key("p", "runtime");
     assert_eq!(
         auth_of(&registry, "p", "m1"),
-        Err("API key auth failed for provider p".into())
+        Err(
+            "Failed to resolve provider \"p\" header \"x-team\" from environment variable: TEAM"
+                .into()
+        )
     );
     let mut plain = self::registry(
         json!({ "providers": { "p": custom_provider(Some("!exit 1")) } }),
@@ -502,6 +505,7 @@ fn headers_and_auth_header() {
     let mut provider = custom_provider(Some("k"));
     provider["authHeader"] = json!(true);
     provider["headers"] = json!({ "x-a": "1" });
+    provider["models"][0]["headers"] = json!({ "x-b": "from-model", "x-c": "model-only" });
     provider["modelOverrides"] = json!({ "m1": { "headers": { "X-A": "2", "x-b": "3" } } });
     let registry = registry(json!({ "providers": { "p": provider } }), "{}");
     let auth = auth_of(&registry, "p", "m1").expect("auth").expect("some");
@@ -509,8 +513,9 @@ fn headers_and_auth_header() {
         auth.headers,
         Some(vec![
             ("Authorization".into(), "Bearer k".into()),
-            ("X-A".into(), "2".into()),
             ("x-b".into(), "3".into()),
+            ("x-c".into(), "model-only".into()),
+            ("X-A".into(), "2".into()),
         ])
     );
     let mut keyless = custom_provider(None);
@@ -673,7 +678,9 @@ async fn the_stream_function_fails_setup_with_pi_messages() {
     assert_eq!(result.stop_reason, StopReason::Error);
     assert_eq!(
         result.error_message.as_deref(),
-        Some("API key auth failed for provider p")
+        Some(
+            "Failed to resolve API key for provider \"p\" from environment variable: BAKE_TEST_SURELY_UNSET_KEY"
+        )
     );
     model.provider = "ghost".into();
     let stream = stream_fn(&model, &context, SimpleStreamOptions::default()).expect("stream");

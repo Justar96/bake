@@ -1,12 +1,14 @@
-//! The `write` tool, ported from Pi `src/core/tools/write.ts` (v1.1.0; see
-//! the crate's `NOTICE`): creates parent directories, then writes the
-//! content as UTF-8, inside the file's mutation queue on Tokio's blocking
-//! pool. An abort is observed between steps and never releases the queue
-//! while a step runs. Under the session's owner that blocking work holds a
-//! permit, so shutdown waits for a write even when its run was dropped
+//! The `write` tool, ported from Pi `src/core/tools/write.ts` (v1.12.0
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's `NOTICE`):
+//! creates parent directories, then writes the content as UTF-8, inside the
+//! file's mutation queue on Tokio's blocking pool. Leading `@` and Unicode
+//! spaces are kept as written (Pi 1.11.0 #12758). An abort is observed
+//! between steps and never releases the queue while a step runs. Under the
+//! session's owner that blocking work holds a permit, so shutdown waits for
+//! a write even when its run was dropped
 //! ([`crate::tools::index::ToolsOptions::owner`]). Pi's pluggable
-//! `WriteOperations` are not ported;
-//! [`execute_guarded`] is Bake's seam for the sandbox's containment check.
+//! `WriteOperations` are not ported; [`execute_guarded`] is Bake's seam for
+//! the sandbox's containment check.
 //!
 //! Unlike Pi, a write over a file that changed since the session last read
 //! or wrote it is refused, and the file left as it is

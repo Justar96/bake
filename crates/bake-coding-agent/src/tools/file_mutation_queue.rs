@@ -1,7 +1,10 @@
 //! Serialize local file mutations as Pi's `src/core/tools/file-mutation-queue.ts`
-//! does (v1.1.0; see the crate's `NOTICE`). All callers share one process-wide
-//! registry. Registration resolves a path before taking its place in the queue,
-//! in registration order; unrelated files can execute concurrently.
+//! does (v1.12.0 `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's
+//! `NOTICE`). All callers share one process-wide registry. Registration
+//! resolves a path (canonicalizing the nearest existing ancestor for
+//! non-existent paths, and case-folding on Windows; Pi 1.10.0 #13004) before
+//! taking its place in the queue, in registration order; unrelated files can
+//! execute concurrently.
 //!
 //! The callback is synchronous. Async callers must run the whole call on an
 //! owned blocking worker and await it during teardown. Dropping an async wait
@@ -43,8 +46,10 @@ pub fn with_file_mutation_queue<T>(
         .run(|| mutation_key(file_path), operation)
 }
 
-/// The key of `path`'s queue: its resolved form when it exists, else its
-/// lexical absolute path.
+/// The key of `path`'s queue: its canonicalized realpath when it exists, or
+/// its nearest existing ancestor canonicalized with the remaining non-existent
+/// suffix reattached (so symlinked parents share one queue key), case-folded
+/// on Windows (Pi 1.10.0 #13004).
 pub(crate) fn mutation_key(path: &Path) -> io::Result<PathBuf> {
     // path.resolve does not expand '~' or shell paths; the tool owns that step.
     let absolute = if path.is_absolute() {
@@ -55,16 +60,39 @@ pub(crate) fn mutation_key(path: &Path) -> io::Result<PathBuf> {
     let resolved = lexical_normalize(&absolute);
     match std::fs::canonicalize(&resolved) {
         Ok(canonical) => Ok(normalize_key(canonical)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(normalize_key(resolved))
+        Err(error) if is_missing_path_error(&error) => {
+            Ok(normalize_key(canonicalize_nearest_ancestor(&resolved)?))
         }
         Err(error) => Err(error),
     }
+}
+
+fn is_missing_path_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn canonicalize_nearest_ancestor(resolved: &Path) -> io::Result<PathBuf> {
+    let mut tail = Vec::new();
+    let mut current = resolved;
+    while let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
+        tail.push(name);
+        match std::fs::canonicalize(parent) {
+            Ok(mut canonical) => {
+                for segment in tail.into_iter().rev() {
+                    canonical.push(segment);
+                }
+                return Ok(canonical);
+            }
+            Err(error) if is_missing_path_error(&error) => {
+                current = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(resolved.to_owned())
 }
 
 #[cfg(not(windows))]
@@ -76,24 +104,32 @@ fn normalize_key(path: PathBuf) -> PathBuf {
 fn normalize_key(path: PathBuf) -> PathBuf {
     use std::path::{Component, Prefix};
     let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return path;
-    };
-    // canonicalize adds a verbatim prefix, unlike Node realpath. Without this
-    // normalization, creating a missing file changes its key mid-operation.
-    let mut normalized = match prefix.kind() {
-        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
-        Prefix::VerbatimUNC(server, share) => {
-            let mut prefix = std::ffi::OsString::from(r"\\");
-            prefix.push(server);
-            prefix.push(r"\");
-            prefix.push(share);
-            PathBuf::from(prefix)
+    let normalized = match components.next() {
+        Some(Component::Prefix(prefix)) => {
+            // canonicalize adds a verbatim prefix, unlike Node realpath. Without this
+            // normalization, creating a missing file changes its key mid-operation.
+            match prefix.kind() {
+                Prefix::VerbatimDisk(drive) => {
+                    let mut out = PathBuf::from(format!("{}:", char::from(drive)));
+                    out.push(components.as_path());
+                    out
+                }
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut prefix = std::ffi::OsString::from(r"\\");
+                    prefix.push(server);
+                    prefix.push(r"\");
+                    prefix.push(share);
+                    let mut out = PathBuf::from(prefix);
+                    out.push(components.as_path());
+                    out
+                }
+                _ => path,
+            }
         }
-        _ => return path,
+        _ => path,
     };
-    normalized.push(components.as_path());
-    normalized
+    // Pi 1.10.0 #13004: case-fold Windows keys so `a.txt` and `A.txt` share a queue.
+    PathBuf::from(normalized.to_string_lossy().to_lowercase())
 }
 
 #[cfg(test)]

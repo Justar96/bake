@@ -1,6 +1,7 @@
 //! JSON-schema strict sampling for tool declarations.
 //!
-//! Ported from Pi `packages/ai/src/api/constrained-sampling.ts` (v1.1.0):
+//! Ported from Pi `packages/ai/src/api/constrained-sampling.ts` (v1.12.0,
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`):
 //! `makeStrictJsonSchema`, `resolveJsonSchemaStrictSampling`, and
 //! `getJsonSchemaToolParameters`. Grammar-constrained (custom) tools are not
 //! ported; those tools are sent as plain function tools.
@@ -89,6 +90,12 @@ fn make_node_strict(
                 return Err(Unsupported(format!("{key}: {value} is unsupported")));
             }
         }
+    }
+    // OpenAI strict mode rejects nodes without a type; a bare enum counts as
+    // typed, a bare const does not (Pi v1.6.0, #12049).
+    if !object.contains_key("type") && !object.contains_key("anyOf") && !object.contains_key("enum")
+    {
+        return Err(Unsupported("schemas without a type are unsupported".into()));
     }
     if let Some(any_of) = object.get_mut("anyOf") {
         let Some(variants) = any_of
@@ -284,6 +291,55 @@ mod tests {
         assert_eq!(
             resolve_json_schema_strict_sampling(&tool, false, None).unwrap_err(),
             "Tool \"t\" requires JSON-schema constrained sampling, but strict tools are unsupported."
+        );
+    }
+
+    // Pi v1.6.0, #12049: reject typeless schema nodes (items: {}, bare const)
+    // while keeping bare enum allowed.
+    #[test]
+    fn rejects_typeless_nodes_but_allows_bare_enum() {
+        assert_eq!(
+            make_strict_json_schema(
+                &json!({
+                    "type": "object",
+                    "properties": { "xs": { "type": "array", "items": {} } }
+                }),
+                None
+            )
+            .unwrap_err(),
+            "schemas without a type are unsupported"
+        );
+        assert_eq!(
+            make_strict_json_schema(
+                &json!({
+                    "type": "object",
+                    "properties": { "k": { "const": "v" } }
+                }),
+                None
+            )
+            .unwrap_err(),
+            "schemas without a type are unsupported"
+        );
+        let enum_schema = json!({
+            "type": "object",
+            "properties": { "mode": { "enum": ["a", "b"] } },
+            "required": ["mode"]
+        });
+        assert!(make_strict_json_schema(&enum_schema, None).is_ok());
+        let prefer_typeless = Tool {
+            name: "t".into(),
+            description: "d".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "xs": { "type": "array", "items": {} } }
+            }),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictPreference::Prefer,
+            }),
+        };
+        assert_eq!(
+            resolve_json_schema_strict_sampling(&prefer_typeless, true, None),
+            Ok(None)
         );
     }
 }

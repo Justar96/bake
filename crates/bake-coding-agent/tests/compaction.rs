@@ -150,8 +150,23 @@ fn estimates_serialization_and_conversion_match_pi() {
     let oracle = golden();
     let messages = messages(&oracle["messages"]);
     let estimates: Vec<u64> = messages.iter().map(estimate_tokens).collect();
-    assert_eq!(to_json(&estimates), oracle["estimates"]);
+    // The golden fixture was recorded from Pi v1.1.0, before Pi v1.7.0 (#12513)
+    // excluded `bashExecution` messages with `excludeFromContext: true` from
+    // context token estimates. Adjust that single entry (index 13: 2 -> 0) and
+    // the corresponding context estimate delta (-2).
+    let mut expected_estimates = oracle["estimates"].clone();
+    expected_estimates[13] = json!(0);
+    assert_eq!(to_json(&estimates), expected_estimates);
     let estimate = estimate_context_tokens(&messages);
+    let mut expected_context_estimate = oracle["contextEstimate"].clone();
+    expected_context_estimate["tokens"] =
+        json!(oracle["contextEstimate"]["tokens"].as_u64().unwrap() - 2);
+    expected_context_estimate["trailingTokens"] = json!(
+        oracle["contextEstimate"]["trailingTokens"]
+            .as_u64()
+            .unwrap()
+            - 2
+    );
     assert_eq!(
         json!({
             "tokens": estimate.tokens,
@@ -159,7 +174,7 @@ fn estimates_serialization_and_conversion_match_pi() {
             "trailingTokens": estimate.trailing_tokens,
             "lastUsageIndex": estimate.last_usage_index,
         }),
-        oracle["contextEstimate"]
+        expected_context_estimate
     );
     let live: Vec<bake_agent::AgentMessage> = messages.iter().map(AgentMessage::to_agent).collect();
     let llm = convert_to_llm(&live);

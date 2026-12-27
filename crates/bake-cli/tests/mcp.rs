@@ -1146,7 +1146,7 @@ fn refused_entries_are_reported_and_valid_servers_start(case: &Arc<Case>) {
         "bad": { "args": ["no command"] },
         "legacy": { "type": "sse", "url": "https://example.com/sse" },
         "remote": { "url": "http://93.184.216.34/mcp" },
-        "code": { "command": "x", "exposure": "codemode" },
+        "code": { "command": "x", "exposure": "deferred" },
         "cmd": { "command": "x", "env": { "TOKEN": "!print-the-secret-value" } },
         "esc\u{1b}[31mname": { "command": "x" },
         "unset": unset,
@@ -1159,7 +1159,7 @@ fn refused_entries_are_reported_and_valid_servers_start(case: &Arc<Case>) {
         format!("Warning: MCP: {shown}: server \"bad\" needs either \"command\""),
         format!("Warning: MCP: {shown}: server \"legacy\": legacy SSE transport is not supported"),
         format!(
-            "Warning: MCP: {shown}: server \"code\": exposure \"codemode\" is not supported yet; use \"direct\" or \"hidden\""
+            "Warning: MCP: {shown}: server \"code\": exposure \"deferred\" is not supported yet; use \"direct\", \"codemode\", or \"hidden\""
         ),
         format!("Warning: MCP: {shown}: server \"cmd\": env \"TOKEN\" runs a command"),
         format!("Warning: MCP: {shown}: invalid server name \"esc\\u{{1b}}[31mname\""),

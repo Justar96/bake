@@ -1,10 +1,13 @@
 //! Context compaction for long sessions.
 //!
 //! Ported from Pi `packages/coding-agent/src/core/compaction/compaction.ts`
-//! (v1.1.0): token estimation, cut points, [`prepare_compaction`], the
-//! summarization prompts, [`compact`], file-operation tracking, and
-//! [`estimate_projected_context_tokens`]. [`branch_summarization`] ports
-//! `branch-summarization.ts` and [`utils`] ports `utils.ts`.
+//! (v1.12.0 `145f6b3a1f9239e82e587ad60a17290227ae1b55`): token estimation
+//! (including skipping `!!` `bashExecution` messages with
+//! `excludeFromContext: true`, Pi 1.7.0 #12513), cut points,
+//! [`prepare_compaction`], the summarization prompts, [`compact`],
+//! file-operation tracking, and [`estimate_projected_context_tokens`].
+//! [`branch_summarization`] ports `branch-summarization.ts` and [`utils`]
+//! ports `utils.ts`.
 //!
 //! These are pure functions over session entries and stored messages (the
 //! JSON objects a session holds, read without validation as Pi reads them)
@@ -407,7 +410,16 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                 .sum(),
             _ => 0,
         },
-        "bashExecution" => str_len(object.get("command")) + str_len(object.get("output")),
+        "bashExecution" => {
+            if object
+                .get("excludeFromContext")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return 0;
+            }
+            str_len(object.get("command")) + str_len(object.get("output"))
+        }
         "branchSummary" | "compactionSummary" => str_len(object.get("summary")),
         _ => return 0,
     };
@@ -1434,6 +1446,52 @@ pub async fn compact(
         details: Some(Value::Object(details)),
         path: SummaryPath::Standard,
     })
+}
+
+#[cfg(test)]
+mod exclude_bash_tests {
+    use super::*;
+    use serde_json::json;
+
+    // Pi 1.7.0 #12513: `!!` bash executions (`excludeFromContext: true`) never
+    // reach the LLM context and must contribute 0 tokens.
+    #[test]
+    fn excluded_bash_execution_contributes_zero_tokens() {
+        let huge_output = "x".repeat(400_000);
+        let excluded = AgentMessage::from_json(
+            json!({
+                "role": "bashExecution",
+                "command": "cat huge.log",
+                "output": huge_output,
+                "exitCode": 0,
+                "cancelled": false,
+                "truncated": false,
+                "excludeFromContext": true,
+                "timestamp": 1,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        assert_eq!(estimate_tokens(&excluded), 0);
+
+        let included = AgentMessage::from_json(
+            json!({
+                "role": "bashExecution",
+                "command": "echo hi",
+                "output": "hi\n",
+                "exitCode": 0,
+                "cancelled": false,
+                "truncated": false,
+                "excludeFromContext": false,
+                "timestamp": 2,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        assert!(estimate_tokens(&included) > 0);
+    }
 }
 
 #[cfg(test)]

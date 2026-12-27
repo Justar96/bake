@@ -156,7 +156,10 @@ fn find_formats_recorded_fd_output_as_pi() {
         let limit = effective_limit(args["limit"].as_f64());
         let pattern = args["pattern"].as_str().expect("pattern");
         // The recording is Pi v1.1.0's argv, which asked fd for `limit`
-        // results; v1.5.2 asks for one more (#11747).
+        // results (v1.5.2 asks for one more, #11747) and left relative path
+        // globs unanchored (v1.12.0 `145f6b3a1f9239e82e587ad60a17290227ae1b55`
+        // anchors them to `<DIR>/` and passes `--ignore-case` for lowercase
+        // patterns, Pi 1.6.0 #12066).
         let mut mine = argv(&fd_args(pattern, &search_path, limit), &dir_text);
         let at = mine
             .as_array()
@@ -164,6 +167,21 @@ fn find_formats_recorded_fd_output_as_pi() {
             .expect("--max-results");
         assert_eq!(mine[at + 1], json!(number_to_string(limit + 1.0)), "{name}");
         mine[at + 1] = json!(number_to_string(limit));
+        if let Some(args) = mine.as_array_mut()
+            && let Some(sep) = args.iter().position(|arg| arg == "--")
+            && let Some(pat) = args[sep + 1].as_str()
+            && let Some(stripped) = pat.strip_prefix(&format!("{}/", support::DIR))
+        {
+            let v1_1_pattern = if !stripped.starts_with("**/") && stripped != "**" {
+                format!("**/{stripped}")
+            } else {
+                stripped.to_owned()
+            };
+            args[sep + 1] = json!(v1_1_pattern);
+            if let Some(ic) = args.iter().position(|arg| arg == "--ignore-case") {
+                args.remove(ic);
+            }
+        }
         assert_eq!(mine, case["argv"], "{name} argv");
         let stdout = substitute(&case["stdout"], &dir_text);
         let stdout = stdout.as_str().expect("stdout");

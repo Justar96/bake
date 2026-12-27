@@ -336,6 +336,10 @@ fn completions_detects_compat_from_the_route() {
         "http://127.0.0.1:8317/v1",
     );
     let compat = openai_completions::detect_compat(&proxy);
+    assert!(compat.supports_store && !compat.supports_developer_role);
+
+    let openai = model("openai-completions", "openai", "https://api.openai.com/v1");
+    let compat = openai_completions::detect_compat(&openai);
     assert!(compat.supports_store && compat.supports_developer_role);
 }
 
@@ -607,7 +611,7 @@ async fn responses_stream_over_http() {
     assert_eq!(result.usage.total_tokens, 14);
     let request = &server.requests()[0];
     assert_eq!(request.line, "POST /v1/responses");
-    assert_eq!(request.header("session_id"), Some("session-1"));
+    assert_eq!(request.header("session-id"), Some("session-1"));
     assert_eq!(request.body["prompt_cache_key"], json!("session-1"));
     assert_eq!(request.body["store"], json!(false));
 
@@ -656,9 +660,9 @@ async fn responses_stream_over_http() {
     .await;
     let reqs = server2.requests();
     assert_eq!(reqs[0].header("x-session-affinity"), Some("session-2"));
-    assert_eq!(reqs[0].header("session_id"), Some("session-2"));
+    assert_eq!(reqs[0].header("session-id"), Some("session-2"));
     assert_eq!(reqs[1].header("x-session-affinity"), None);
-    assert_eq!(reqs[1].header("session_id"), None);
+    assert_eq!(reqs[1].header("session-id"), None);
     assert_eq!(reqs[1].header("x-client-request-id"), None);
     assert_eq!(
         request.body["input"][0],
@@ -1215,4 +1219,235 @@ fn responses_check_the_initial_arguments_of_an_added_tool_call() {
             processor_max + 1
         ))
     );
+}
+
+#[test]
+fn anthropic_maps_schema_enforcement_failed_to_retryable_error() {
+    let (reason, error) =
+        anthropic_messages::map_stop_reason("schema_enforcement_failed", None).expect("mapped");
+    assert_eq!(reason, StopReason::Error);
+    let message = error.expect("error message");
+    assert!(message.contains("schema_enforcement_failed"), "{message}");
+    let mut assistant = crate::providers::faux::faux_assistant_message("");
+    assistant.stop_reason = reason;
+    assistant.error_message = Some(message);
+    assert!(crate::utils::retry::is_retryable_assistant_error(
+        &assistant
+    ));
+}
+
+#[test]
+fn malformed_final_tool_call_json_sets_arguments_error_in_all_three_apis() {
+    let malformed = "{\"path\":\"a.rs\"";
+
+    // Anthropic Messages
+    let m = model(
+        "anthropic-messages",
+        "anthropic",
+        "https://api.anthropic.com",
+    );
+    let (sender, _stream) = assistant_message_channel();
+    let mut anthropic = anthropic_messages::AnthropicStreamProcessor::new(
+        &m,
+        AssistantMessage::pending(&m),
+        false,
+        Vec::new(),
+    );
+    anthropic
+        .handle_event(
+            &json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "tu_1", "name": "read", "input": {} } }),
+            &sender,
+        )
+        .unwrap();
+    anthropic
+        .handle_event(
+            &json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": malformed } }),
+            &sender,
+        )
+        .unwrap();
+    anthropic
+        .handle_event(
+            &json!({ "type": "content_block_stop", "index": 0 }),
+            &sender,
+        )
+        .unwrap();
+    let call = tool_call(&anthropic.output).expect("anthropic tool call");
+    assert!(call.arguments.is_empty());
+    assert!(
+        call.arguments_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Received arguments:\n{\"path\":\"a.rs\""))
+    );
+
+    // OpenAI Completions
+    let m = model("openai-completions", "openai", "https://api.openai.com/v1");
+    let (sender, _stream) = assistant_message_channel();
+    let mut completions =
+        openai_completions::CompletionsStreamProcessor::new(&m, AssistantMessage::pending(&m));
+    completions
+        .handle_chunk(
+            &json!({
+                "id": "chatcmpl_1",
+                "choices": [{
+                    "delta": { "tool_calls": [{ "index": 0, "id": "call_1", "type": "function", "function": { "name": "read", "arguments": malformed } }] },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            &sender,
+        )
+        .unwrap();
+    completions.finish_blocks(&sender);
+    let call = tool_call(&completions.output).expect("completions tool call");
+    assert!(call.arguments.is_empty());
+    assert!(
+        call.arguments_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Received arguments:\n{\"path\":\"a.rs\""))
+    );
+
+    // OpenAI Responses
+    let (result, output) = feed(&[
+        json!({ "type": "response.output_item.added", "output_index": 0, "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": "" } }),
+        json!({ "type": "response.function_call_arguments.delta", "output_index": 0, "delta": malformed }),
+        json!({ "type": "response.output_item.done", "output_index": 0, "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": malformed } }),
+        json!({ "type": "response.completed", "response": { "id": "resp_bad_json", "status": "completed" } }),
+    ]);
+    assert!(result.is_ok());
+    let call = tool_call(&output).expect("responses tool call");
+    assert!(call.arguments.is_empty());
+    assert!(
+        call.arguments_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Received arguments:\n{\"path\":\"a.rs\""))
+    );
+}
+
+#[test]
+fn completions_reasoning_details_accepts_signature_only_and_keeps_distinct_indices_separate() {
+    let m = model(
+        "openai-completions",
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+    );
+    let (sender, _stream) = assistant_message_channel();
+    let mut processor =
+        openai_completions::CompletionsStreamProcessor::new(&m, AssistantMessage::pending(&m));
+    for chunk in [
+        json!({
+            "id": "or_1",
+            "choices": [{
+                "delta": {
+                    "reasoning_details": [
+                        { "type": "reasoning.text", "index": 0, "text": "part 1 " },
+                        { "type": "reasoning.text", "index": 0, "signature": "sig_0" }
+                    ]
+                }
+            }]
+        }),
+        json!({
+            "id": "or_1",
+            "choices": [{
+                "delta": {
+                    "reasoning_details": [
+                        { "type": "reasoning.text", "index": 1, "text": "part 2", "signature": "sig_1" }
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        }),
+    ] {
+        processor.handle_chunk(&chunk, &sender).unwrap();
+    }
+    processor.finish_blocks(&sender);
+    let thinking = processor
+        .output
+        .content
+        .iter()
+        .find_map(|block| match block {
+            AssistantContentBlock::Thinking(thinking) => Some(thinking),
+            _ => None,
+        })
+        .expect("thinking block");
+    let details: Value =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature")).unwrap();
+    assert_eq!(
+        details,
+        json!([
+            { "type": "reasoning.text", "index": 0, "text": "part 1 ", "signature": "sig_0" },
+            { "type": "reasoning.text", "index": 1, "text": "part 2", "signature": "sig_1" }
+        ])
+    );
+}
+
+#[test]
+fn completions_captures_openrouter_native_finish_reason_and_flags_malformed_empty_stop() {
+    let m = model(
+        "openai-completions",
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+    );
+    let (sender, _stream) = assistant_message_channel();
+    let mut processor =
+        openai_completions::CompletionsStreamProcessor::new(&m, AssistantMessage::pending(&m));
+    processor
+        .handle_chunk(
+            &json!({
+                "id": "or_empty",
+                "choices": [{
+                    "delta": { "reasoning": "thinking only" },
+                    "finish_reason": "stop",
+                    "native_finish_reason": "MALFORMED_RESPONSE"
+                }]
+            }),
+            &sender,
+        )
+        .unwrap();
+    processor.finish_blocks(&sender);
+    let err = processor.complete(true).unwrap_err();
+    assert_eq!(
+        processor.output.raw_stop_reason.as_deref(),
+        Some("stop.MALFORMED_RESPONSE")
+    );
+    assert_eq!(processor.output.stop_reason, StopReason::Error);
+    assert!(
+        err.message.contains(
+            "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)"
+        ),
+        "{}",
+        err.message
+    );
+    assert!(crate::utils::retry::is_retryable_assistant_error(
+        &processor.output
+    ));
+
+    // When finish_reason is already an error, native_finish_reason is appended.
+    let (sender2, _stream2) = assistant_message_channel();
+    let mut processor2 =
+        openai_completions::CompletionsStreamProcessor::new(&m, AssistantMessage::pending(&m));
+    processor2
+        .handle_chunk(
+            &json!({
+                "id": "or_err",
+                "choices": [{
+                    "delta": {},
+                    "finish_reason": "error",
+                    "native_finish_reason": "UNEXPECTED_TOOL_CALL"
+                }]
+            }),
+            &sender2,
+        )
+        .unwrap();
+    processor2.finish_blocks(&sender2);
+    let err2 = processor2.complete(true).unwrap_err();
+    assert_eq!(
+        processor2.output.raw_stop_reason.as_deref(),
+        Some("error.UNEXPECTED_TOOL_CALL")
+    );
+    assert_eq!(
+        err2.message,
+        "Provider finish_reason: error (native_finish_reason: UNEXPECTED_TOOL_CALL)"
+    );
+    assert!(crate::utils::retry::is_retryable_assistant_error(
+        &processor2.output
+    ));
 }

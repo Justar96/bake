@@ -3,7 +3,8 @@
 //! Ported from Pi `packages/coding-agent/src/core/model-runtime.ts`,
 //! `provider-composer.ts`, and `model-registry.ts`, with the auth
 //! resolution of `packages/ai/src/auth/resolve.ts` and `models.ts`
-//! (v1.1.0), as far as print mode needs them.
+//! (v1.12.0, `145f6b3a1f9239e82e587ad60a17290227ae1b55`), as far as print
+//! mode needs them.
 //!
 //! | Module | Pi source |
 //! |---|---|
@@ -721,10 +722,9 @@ fn compose(
         .unwrap_or_default();
     for model in &models {
         let mut headers: Vec<(String, String)> = Vec::new();
+        // Apply `models` headers before `modelOverrides` headers so override
+        // headers win (Pi v1.11.0).
         let sources = [
-            overrides
-                .and_then(|overrides| overrides.get(&model.id))
-                .and_then(|value| value.get("headers")),
             config
                 .get("models")
                 .and_then(Value::as_array)
@@ -734,6 +734,9 @@ fn compose(
                     })
                 })
                 .and_then(|definition| definition.get("headers")),
+            overrides
+                .and_then(|overrides| overrides.get(&model.id))
+                .and_then(|value| value.get("headers")),
         ];
         for source in sources {
             for (name, value) in string_record(source).unwrap_or_default() {
@@ -959,8 +962,7 @@ impl ModelRegistry {
         };
         Ok(entry
             .auth
-            .resolve(credential.as_ref())
-            .map_err(|_| format!("API key auth failed for provider {provider}"))?
+            .resolve(credential.as_ref())?
             .and_then(|auth| auth.api_key))
     }
 
@@ -1126,11 +1128,7 @@ impl ModelRegistry {
                 None => return Ok(None),
             },
         };
-        let Some(mut result) = provider
-            .auth
-            .resolve(credential.as_ref())
-            .map_err(|_| format!("API key auth failed for provider {}", provider.id))?
-        else {
+        let Some(mut result) = provider.auth.resolve(credential.as_ref())? else {
             return Ok(None);
         };
         let model_headers: Option<Vec<(String, String)>> = model.headers.as_ref().map(|headers| {

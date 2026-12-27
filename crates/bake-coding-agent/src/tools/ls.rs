@@ -1,7 +1,7 @@
-//! The `ls` tool, ported from Pi `src/core/tools/ls.ts` (v1.1.0; the limit
-//! floor from v1.5.2; see the crate's `NOTICE`): a directory's entries
-//! sorted case-insensitively, directories marked with `/`, dotfiles
-//! included, limited to `limit` entries (at least 1) and 50 KB.
+//! The `ls` tool, ported from Pi `src/core/tools/ls.ts` (v1.12.0
+//! `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's `NOTICE`): a
+//! directory's entries sorted case-insensitively, directories marked with `/`,
+//! dotfiles included, limited to `limit` entries (at least 1) and 50 KB.
 //!
 //! # Deviations from Pi
 //!
@@ -26,7 +26,7 @@ use crate::tools::definition::{
 };
 use crate::tools::head::HeadCollector;
 use crate::tools::js::{number_to_string, number_value};
-use crate::tools::path_utils::{path_exists, resolve_to_cwd};
+use crate::tools::path_utils::{path_exists, resolve_read_path};
 use crate::tools::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, format_size};
 
 /// Pi's `lsToolSystemPromptContribution` snippet; the definition has no
@@ -101,7 +101,7 @@ async fn execute(
         .max(1.0);
     let work_signal = signal.clone();
     run_blocking_abortable(signal, owner, move || {
-        let dir = resolve_to_cwd(path.as_deref().unwrap_or("."), &cwd)?;
+        let dir = resolve_read_path(path.as_deref().unwrap_or("."), &cwd)?;
         list(&dir, limit, work_signal.as_ref())
     })
     .await

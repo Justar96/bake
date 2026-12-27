@@ -1,4 +1,5 @@
-//! Pi's byte- and line-limited tool output, from `src/core/tools/truncate.ts`.
+//! Pi's byte- and line-limited tool output, from `src/core/tools/truncate.ts`
+//! (v1.12.0 `145f6b3a1f9239e82e587ad60a17290227ae1b55`; see the crate's `NOTICE`).
 //!
 //! Line counting ignores a final newline. Byte limits count UTF-8, while
 //! [`truncate_line`] and [`slice_head`] count UTF-16 code units as Pi's
@@ -43,7 +44,8 @@ pub struct TruncationResult {
     pub total_bytes: usize,
     pub output_lines: usize,
     pub output_bytes: usize,
-    /// The only kept line is the UTF-8-safe end of an overlong last line.
+    /// Whether the first output line was partially truncated: an over-long line
+    /// at the end, possibly followed by blank lines (only for tail truncation).
     pub last_line_partial: bool,
     pub first_line_exceeds_limit: bool,
     pub max_lines: usize,
@@ -53,6 +55,10 @@ pub struct TruncationResult {
 fn lines(content: &str) -> impl DoubleEndedIterator<Item = &str> {
     // `str::lines` also removes CR in CRLF, which Pi preserves here.
     content.split_terminator('\n')
+}
+
+fn is_blank_line(line: &str) -> bool {
+    line.trim().is_empty()
 }
 
 pub fn format_size(bytes: usize) -> String {
@@ -130,25 +136,38 @@ pub fn truncate_head(content: &str, options: TruncationOptions) -> TruncationRes
     result
 }
 
-/// Keep complete lines from the end. If the last line alone exceeds the
-/// byte limit, keep its UTF-8-safe suffix and set `last_line_partial`.
+/// Keep complete lines from the end. If the last non-blank line (with nothing
+/// or only blank lines after it) exceeds the byte limit, keep its UTF-8-safe
+/// suffix and set `last_line_partial`.
 pub fn truncate_tail(content: &str, options: TruncationOptions) -> TruncationResult {
     let mut result = initial(content, options);
     if !result.truncated {
         return unchanged(result, content);
     }
-    let mut kept = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
     for line in lines(content).rev().take(options.max_lines) {
         let separator = usize::from(!kept.is_empty());
         if line.len().saturating_add(separator) > options.max_bytes - result.output_bytes {
             result.truncated_by = Some(TruncatedBy::Bytes);
-            if kept.is_empty() {
-                let mut start = line.len().saturating_sub(options.max_bytes);
+            // Edge case (Pi 1.6.0 #12062): if this line exceeds the limit and
+            // nothing or only blank lines come after it, take the end of the
+            // line (partial) so the output is not just the blank lines.
+            let remaining_bytes = options
+                .max_bytes
+                .saturating_sub(result.output_bytes)
+                .saturating_sub(separator);
+            if kept.is_empty()
+                || (!is_blank_line(line)
+                    && kept.iter().all(|kept_line| is_blank_line(kept_line))
+                    && remaining_bytes > 0)
+            {
+                let mut start = line.len().saturating_sub(remaining_bytes);
                 while !line.is_char_boundary(start) {
                     start += 1;
                 }
-                kept.push(&line[start..]);
-                result.output_bytes = line.len() - start;
+                let truncated_line = &line[start..];
+                kept.push(truncated_line);
+                result.output_bytes += separator + truncated_line.len();
                 result.last_line_partial = true;
             }
             break;
@@ -342,6 +361,41 @@ mod tests {
         assert_eq!(slice_head("abc", 0), "");
     }
 
+    // Pi v1.6.0 #12062: overlong line followed by blank lines keeps the
+    // UTF-8-safe tail of the overlong line plus the trailing blank lines.
+    #[test]
+    fn tail_truncation_keeps_overlong_line_before_blank_lines() {
+        let overlong = format!("{}END", "a".repeat(200));
+        let content = format!("{overlong}\n\n   \n");
+        let result = truncate_tail(
+            &content,
+            TruncationOptions {
+                max_lines: 100,
+                max_bytes: 50,
+            },
+        );
+        assert!(result.truncated);
+        assert!(result.last_line_partial);
+        assert_eq!(result.truncated_by, Some(TruncatedBy::Bytes));
+        assert_eq!(result.output_lines, 3);
+        assert!(result.content.ends_with("END\n\n   "));
+        assert!(result.content.len() <= 50);
+
+        // Multi-byte UTF-8 boundary is respected when taking the partial suffix.
+        let utf8_overlong = "é".repeat(50);
+        let utf8_content = format!("{utf8_overlong}\n\n");
+        let utf8_result = truncate_tail(
+            &utf8_content,
+            TruncationOptions {
+                max_lines: 100,
+                max_bytes: 10,
+            },
+        );
+        assert!(utf8_result.last_line_partial);
+        assert_eq!(utf8_result.output_lines, 2);
+        assert_eq!(utf8_result.content, format!("{}\n", "é".repeat(4)));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -413,17 +467,33 @@ mod tests {
             let all: Vec<&str> = lines(&content).collect();
             prop_assert!(result.output_lines <= options.max_lines);
             if result.last_line_partial {
-                // The last line alone was too long: its shortest suffix
-                // that fits, cut between characters.
-                let last = all.last().copied().unwrap_or_default();
-                prop_assert!(last.len() > options.max_bytes);
-                prop_assert_eq!(result.output_lines, 1);
-                prop_assert!(last.ends_with(result.content.as_str()));
-                let cut = last.len() - result.content.len();
-                let shortest = last[..cut]
+                // Either the last line alone was too long, or a non-blank
+                // overlong line was followed only by blank lines: the first
+                // output line is its UTF-8-safe suffix fitting in the
+                // remaining byte budget.
+                prop_assert!(result.output_lines >= 1);
+                let out_lines: Vec<&str> = result.content.split('\n').collect();
+                prop_assert_eq!(out_lines.len(), result.output_lines);
+                let tail_start = all.len() - result.output_lines;
+                let source = all[tail_start];
+                let trailing_blanks = &all[tail_start + 1..];
+                prop_assert_eq!(&out_lines[1..], trailing_blanks);
+                if !trailing_blanks.is_empty() {
+                    prop_assert!(!is_blank_line(source));
+                    prop_assert!(trailing_blanks.iter().all(|line| is_blank_line(line)));
+                }
+                let partial = out_lines[0];
+                prop_assert!(source.ends_with(partial));
+                let trailing_bytes: usize = trailing_blanks
+                    .iter()
+                    .map(|line| line.len() + 1)
+                    .sum();
+                let remaining = options.max_bytes.saturating_sub(trailing_bytes);
+                let cut = source.len() - partial.len();
+                let shortest = source[..cut]
                     .chars()
                     .next_back()
-                    .is_none_or(|ch| result.content.len() + ch.len_utf8() > options.max_bytes);
+                    .is_none_or(|ch| partial.len() + ch.len_utf8() > remaining);
                 prop_assert!(shortest);
                 return Ok(());
             }

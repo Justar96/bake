@@ -1,8 +1,12 @@
 //! Tool discovery ranking, ported from Pi's
 //! `packages/coding-agent/src/extensions/tool-search/tool.ts` (v1.3.0; MIT,
-//! see `NOTICE`): an Okapi BM25 ranker over tool metadata, which the host
-//! uses to answer a script's `searchTools()`. The `tool_search` tool itself is
-//! not ported.
+//! see `NOTICE`) with local `$ref` indexing from Pi v1.12.0's
+//! `packages/codemode/src/ranking.ts`
+//! (`145f6b3a1f9239e82e587ad60a17290227ae1b55`): an Okapi BM25 ranker over
+//! tool metadata, which the host uses to answer a script's `searchTools()`.
+//! The `tool_search` tool itself is not ported.
+
+use std::collections::HashSet;
 
 use serde_json::Value;
 
@@ -134,27 +138,82 @@ fn split_acronyms(text: &str) -> String {
     out
 }
 
-/// Schema descriptions and property names, recursively.
-fn schema_text(schema: &Value, parts: &mut Vec<String>) {
+/// `decodeURIComponent`; `None` where JavaScript would throw.
+fn decode_uri_component(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = segment.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The subschema a local `$ref` (`#`, `#/$defs/Item`) names in `root`, or
+/// `None` for remote, malformed, or missing references. Pointer segments are
+/// URI-decoded and JSON Pointer unescaped (`~1` is `/`, `~0` is `~`).
+fn resolve_schema_ref<'a>(reference: &str, root: &'a Value) -> Option<&'a Value> {
+    if reference != "#" && !reference.starts_with("#/") {
+        return None;
+    }
+    let mut current = root;
+    for segment in reference
+        .get(2..)
+        .unwrap_or("")
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+    {
+        let key = decode_uri_component(segment)?
+            .replace("~1", "/")
+            .replace("~0", "~");
+        current = current.as_object()?.get(&key)?;
+    }
+    matches!(current, Value::Bool(_) | Value::Object(_)).then_some(current)
+}
+
+/// Schema descriptions and property names, recursively, following local
+/// `$ref`s into `root`. `seen` holds the subschemas already reached through a
+/// reference, so recursive and shared definitions are read once, and
+/// definitions no property references are not read.
+fn schema_text(
+    schema: &Value,
+    root: &Value,
+    parts: &mut Vec<String>,
+    seen: &mut HashSet<*const Value>,
+) {
     let Value::Object(schema) = schema else {
         return;
     };
+    if let Some(Value::String(reference)) = schema.get("$ref")
+        && let Some(target) = resolve_schema_ref(reference, root)
+        && target.is_object()
+        && seen.insert(std::ptr::from_ref(target))
+    {
+        schema_text(target, root, parts, seen);
+    }
     if let Some(Value::String(description)) = schema.get("description") {
         parts.push(description.clone());
     }
     if let Some(Value::Object(properties)) = schema.get("properties") {
         for (name, property) in properties {
             parts.push(name.clone());
-            schema_text(property, parts);
+            schema_text(property, root, parts, seen);
         }
     }
     if let Some(items) = schema.get("items") {
-        schema_text(items, parts);
+        schema_text(items, root, parts, seen);
     }
     for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(Value::Array(variants)) = schema.get(key) {
             for variant in variants {
-                schema_text(variant, parts);
+                schema_text(variant, root, parts, seen);
             }
         }
     }
@@ -175,7 +234,8 @@ pub fn create_tool_search_document(
         description.to_owned(),
     ];
     if let Some(parameters) = parameters {
-        schema_text(parameters, &mut parts);
+        let mut seen = HashSet::from([std::ptr::from_ref(parameters)]);
+        schema_text(parameters, parameters, &mut parts, &mut seen);
     }
     if let Some(namespace) = namespace {
         parts.push(namespace.name.clone());
@@ -375,5 +435,92 @@ mod tests {
         let matches = Bm25Ranker::default().rank("kubernetes", &[document], 8);
         assert_eq!(names(&matches), ["mcp__x__run"]);
         assert!(matches[0].score > 0.0);
+    }
+
+    #[test]
+    fn indexes_properties_and_descriptions_behind_local_refs() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "filter": { "$ref": "#/$defs/FilterSpec" },
+                "legacy": { "$ref": "#/definitions/Legacy~1Item~0v1%20Type" },
+                "remote": { "$ref": "https://example.com/schema.json" },
+                "missing": { "$ref": "#/$defs/DoesNotExist" },
+                "malformed": { "$ref": "#/$defs/%ZZ" }
+            },
+            "$defs": {
+                "FilterSpec": {
+                    "type": "object",
+                    "description": "Filter by assignee or milestone.",
+                    "properties": {
+                        "assignee": { "type": "string", "description": "Username to match" }
+                    }
+                },
+                "UnusedDef": {
+                    "type": "object",
+                    "properties": {
+                        "orphan_secret": { "type": "string", "description": "Never referenced" }
+                    }
+                }
+            },
+            "definitions": {
+                "Legacy/Item~v1 Type": {
+                    "type": "object",
+                    "properties": {
+                        "archive_bucket": { "type": "string", "description": "Cold storage bucket" }
+                    }
+                }
+            }
+        });
+        let docs = [create_tool_search_document(
+            "query_items",
+            "Query items.",
+            Some(&schema),
+            None,
+        )];
+        let ranker = Bm25Ranker::default();
+        assert_eq!(names(&ranker.rank("assignee", &docs, 8)), ["query_items"]);
+        assert_eq!(names(&ranker.rank("milestone", &docs, 8)), ["query_items"]);
+        assert_eq!(
+            names(&ranker.rank("archive bucket", &docs, 8)),
+            ["query_items"]
+        );
+        assert_eq!(
+            names(&ranker.rank("cold storage", &docs, 8)),
+            ["query_items"]
+        );
+        // Unreferenced definitions in `$defs` are not indexed.
+        assert!(ranker.rank("orphan", &docs, 8).is_empty());
+    }
+
+    #[test]
+    fn local_ref_indexing_is_cycle_safe_and_visits_shared_defs_once() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "root_self": { "$ref": "#" },
+                "first": { "$ref": "#/$defs/NodeA" },
+                "second": { "$ref": "#/$defs/NodeA" }
+            },
+            "$defs": {
+                "NodeA": {
+                    "type": "object",
+                    "description": "UniqueMarkerAlpha",
+                    "properties": {
+                        "next": { "$ref": "#/$defs/NodeB" }
+                    }
+                },
+                "NodeB": {
+                    "type": "object",
+                    "description": "UniqueMarkerBeta",
+                    "properties": {
+                        "back": { "$ref": "#/$defs/NodeA" }
+                    }
+                }
+            }
+        });
+        let document = create_tool_search_document("walk_tree", "Walk tree.", Some(&schema), None);
+        assert_eq!(document.text.matches("UniqueMarkerAlpha").count(), 1);
+        assert_eq!(document.text.matches("UniqueMarkerBeta").count(), 1);
     }
 }

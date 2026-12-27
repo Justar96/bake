@@ -1,12 +1,13 @@
 //! The `codemode` tool: the model writes JavaScript that calls other tools.
 //!
 //! Ported from Pi v1.3.0 (`71023aec1546d6d677a65669c5665c0927ce0dd0`, MIT;
-//! see the crate's `NOTICE`): `src/extensions/codemode/{tool,execute,index}.ts`
-//! and the `codemode` settings of `src/core/settings-schema.ts`, with their
-//! tests. The engine is [`bake_codemode`]; nested calls go through
-//! [`bake_agent::ToolContext::nested`], so a script's calls meet the
-//! session's pipeline, permissions, approvals, and sandbox as direct calls
-//! do. Only the script's output reaches the model.
+//! see the crate's `NOTICE`) and updated with Pi v1.12.0
+//! (`145f6b3a1f9239e82e587ad60a17290227ae1b55`) codemode refinements:
+//! `src/extensions/codemode/{tool,execute,index}.ts` and the `codemode`
+//! settings of `src/core/settings-schema.ts`, with their tests. The engine is
+//! [`bake_codemode`]; nested calls go through [`bake_agent::ToolContext::nested`],
+//! so a script's calls meet the session's pipeline, permissions, approvals,
+//! and sandbox as direct calls do. Only the script's output reaches the model.
 //!
 //! Scripts use `tools`, `ALL_TOOLS`, `text()`, `image()`, `exit()`,
 //! `store()`/`load()`, `console.*`, `return <value>`, and the discovery
@@ -37,13 +38,16 @@
 //! - No `models` namespace and no grammar-constrained input: the
 //!   description is Pi's with `models` off, and the tool has no constrained
 //!   sampling.
-//! - Bake has no tool exposures: every tool a session declares is `direct`,
-//!   and none is `deferred` or reachable only from scripts. With `on` the
-//!   `codemode` description therefore lists no tools; with `only` it lists
-//!   every tool scripts can call, and their declarations are left out of
-//!   requests. A script can call exactly the session's declared tools except
-//!   `codemode` (the nested executor's tools, which leave out tools whose
-//!   [`AgentTool::nested_callable`] is cleared).
+//! - Bake has no `deferred` exposure or `tool_search`, and built-in tools are
+//!   `direct`; MCP tools may be `codemode`-only (configured with
+//!   `exposure: "codemode"` or demoted from `direct` when their input schema
+//!   is not declarable). With `on`, the `codemode` description lists only
+//!   `codemode`-only tools (none when there are no such MCP tools, leaving
+//!   default requests unchanged) and withholds their direct declarations;
+//!   with `only`, it lists every tool scripts can call and leaves all of
+//!   their declarations out of requests. A script can call the session's
+//!   active tools except `codemode` (the nested executor's tools, which leave
+//!   out tools whose [`AgentTool::nested_callable`] is cleared).
 //! - MCP servers are namespaces named `mcp__<server>` with the server's name
 //!   as alias, its `description`, and its bounded `instructions`, as Pi's
 //!   `registerTools` builds them. Bake keeps `-` (`mcp__my-server`), where
@@ -357,7 +361,7 @@ pub fn codemode_parameters() -> Value {
     })
 }
 
-const DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.
+const DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node or browser APIs (no `process`, `require`, `fs`, `fetch`, or timers): reach files, commands, and the network through tools.
 - `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.
 - Optional first line: `// @options: {\"max_output_tokens\": 10000}`. Adding `\"timeout_ms\": N` ends the script and cancels its calls after N ms.";
 
@@ -596,10 +600,72 @@ pub fn create_codemode_description(
     sections.join("\n\n")
 }
 
+/// `decodeURIComponent`; `None` where JavaScript would throw.
+fn decode_uri_component(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = segment.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The subschema a local `$ref` (`#`, `#/$defs/Item`) names in `root`, or
+/// `None` for remote, malformed, or missing references. Pointer segments are
+/// URI-decoded and JSON Pointer unescaped (`~1` is `/`, `~0` is `~`).
+fn resolve_schema_ref<'a>(reference: &str, root: &'a Value) -> Option<&'a Value> {
+    if reference != "#" && !reference.starts_with("#/") {
+        return None;
+    }
+    let mut current = root;
+    for segment in reference
+        .get(2..)
+        .unwrap_or("")
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+    {
+        let key = decode_uri_component(segment)?
+            .replace("~1", "/")
+            .replace("~0", "~");
+        current = current.as_object()?.get(&key)?;
+    }
+    matches!(current, Value::Bool(_) | Value::Object(_)).then_some(current)
+}
+
+/// The subschema the local `$ref` chain of `schema` names in `root`, so MCP
+/// output schemas that put their models in `$defs` still show field names.
+/// Remote, missing, and cyclic references stop at the schema holding them.
+fn follow_ref<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    let mut seen: HashSet<*const Value> = HashSet::new();
+    let mut current = schema;
+    while let Some(object) = current.as_object() {
+        if !seen.insert(std::ptr::from_ref(current)) {
+            break;
+        }
+        let Some(Value::String(reference)) = object.get("$ref") else {
+            break;
+        };
+        let Some(target) = resolve_schema_ref(reference, root) else {
+            break;
+        };
+        current = target;
+    }
+    current
+}
+
 /// Pi's `describeFields`: the field names of an object schema, with the
-/// fields of object-typed fields `depth` levels deep.
-fn describe_fields(schema: &Value, depth: usize) -> Option<String> {
-    let schema = schema.as_object()?;
+/// fields of object-typed fields `depth` levels deep. Local `$ref`s resolve
+/// against `root`.
+fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String> {
+    let schema = follow_ref(schema, root).as_object()?;
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return None;
     }
@@ -613,7 +679,7 @@ fn describe_fields(schema: &Value, depth: usize) -> Option<String> {
         .iter()
         .map(|(name, field)| {
             let nested = if depth > 0 {
-                describe_fields(field, depth - 1)
+                describe_fields(field, root, depth - 1)
             } else {
                 None
             };
@@ -637,7 +703,7 @@ fn describe_output(schema: &Value) -> String {
     if rendered == "string" {
         return "a string".to_owned();
     }
-    let described = describe_fields(schema, 1)
+    let described = describe_fields(schema, schema, 1)
         .unwrap_or_else(|| rendered.split_whitespace().collect::<Vec<_>>().join(" "));
     format!("`{described}`")
 }
@@ -656,16 +722,19 @@ pub fn describe_script_call(tool: &AgentTool) -> String {
 }
 
 /// The tools of a session as [`prepare_codemode_loadout`] sees them, Pi's
-/// `ToolLoadout` without exposures.
+/// `ToolLoadout`.
 pub struct ToolLoadout<'a> {
-    /// The tools a request declares, in order, with their own
-    /// descriptions; the callable tools are those whose
-    /// [`AgentTool::nested_callable`] is set.
+    /// The active tools, in order, with their own descriptions; the callable
+    /// tools are those whose [`AgentTool::nested_callable`] is set.
     pub declared: &'a [Arc<AgentTool>],
     /// The namespace of a tool.
     pub namespace: &'a dyn Fn(&str) -> Option<CodemodeNamespace>,
     /// A tool's prompt guidelines.
     pub guidelines: &'a dyn Fn(&str) -> Vec<String>,
+    /// Whether a callable tool is reachable only from `codemode` scripts
+    /// (never declared directly to the model), such as an MCP tool with
+    /// `exposure: "codemode"` or a non-declarable input schema.
+    pub codemode_only: &'a dyn Fn(&str) -> bool,
 }
 
 /// What the active `codemode` tool changes in a request, Pi's
@@ -675,17 +744,18 @@ pub struct ToolLoadoutChanges {
     /// Model-facing descriptions of declared tools, by tool name, in
     /// declaration order; `codemode`'s last.
     pub descriptions: Vec<(String, String)>,
-    /// Declared tools whose declarations requests leave out. They stay
-    /// active and callable, and the transcript still declares them.
+    /// Active tools whose direct declarations requests leave out. They stay
+    /// active and callable from `codemode` scripts, and the transcript still
+    /// records them.
     pub hidden_declarations: Vec<String>,
 }
 
 /// Pi's `prepareCodemodeLoadout`: with [`CodemodeMode::On`] the
-/// descriptions of declared tools scripts can call say how scripts call
-/// them, and the `codemode` description lists the callable tools that are
-/// not declared (none in Bake); with [`CodemodeMode::Only`] the `codemode`
-/// description lists every callable tool, and requests leave out their
-/// declarations. Listed tools carry their prompt guidelines.
+/// descriptions of directly declared tools scripts can call say how scripts
+/// call them, while `codemode`-only tools are listed in the `codemode`
+/// description and left out of direct declarations; with [`CodemodeMode::Only`]
+/// the `codemode` description lists every callable tool, and requests leave
+/// out all of their declarations. Listed tools carry their prompt guidelines.
 pub fn prepare_codemode_loadout(
     loadout: &ToolLoadout<'_>,
     mode: CodemodeMode,
@@ -698,13 +768,18 @@ pub fn prepare_codemode_loadout(
     let mut descriptions = Vec::new();
     if mode == CodemodeMode::On {
         for tool in &callable {
-            descriptions.push((tool.name.clone(), describe_script_call(tool)));
+            if !(loadout.codemode_only)(&tool.name) {
+                descriptions.push((tool.name.clone(), describe_script_call(tool)));
+            }
         }
     }
-    // Every Bake tool is `direct`: with `on` the listing is empty.
     let listed: Vec<Arc<AgentTool>> = match mode {
         CodemodeMode::Only => callable.clone(),
-        CodemodeMode::On => Vec::new(),
+        CodemodeMode::On => callable
+            .iter()
+            .filter(|tool| (loadout.codemode_only)(&tool.name))
+            .cloned()
+            .collect(),
     };
     let options = CodemodeDescriptionOptions {
         namespaces: listed
@@ -724,12 +799,13 @@ pub fn prepare_codemode_loadout(
         CODEMODE_TOOL_NAME.to_owned(),
         create_codemode_description(&listed, &options),
     ));
+    let hidden_declarations = match mode {
+        CodemodeMode::Only => callable.iter().map(|tool| tool.name.clone()).collect(),
+        CodemodeMode::On => listed.iter().map(|tool| tool.name.clone()).collect(),
+    };
     ToolLoadoutChanges {
         descriptions,
-        hidden_declarations: match mode {
-            CodemodeMode::Only => callable.iter().map(|tool| tool.name.clone()).collect(),
-            CodemodeMode::On => Vec::new(),
-        },
+        hidden_declarations,
     }
 }
 
